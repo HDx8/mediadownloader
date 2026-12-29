@@ -20,13 +20,14 @@ import kotlinx.coroutines.withContext
 enum class DownloadMode { VIDEO, AUDIO }
 
 data class QualityOption(
-    val label: String,
-    val height: Int?
+    val height: Int?, // null = best available
+    val approxSizeText: String? = null
 )
 
 data class MediaInfoState(
     val title: String = "",
     val uploader: String = "",
+    val thumbnailUrl: String? = null,
     val durationSeconds: Int = 0,
     val qualities: List<QualityOption> = emptyList()
 )
@@ -35,11 +36,12 @@ data class DownloaderUiState(
     val url: String = "",
     val isFetchingInfo: Boolean = false,
     val isUpdatingEngine: Boolean = false,
-    val errorMessage: String? = null,
+    val errorSummary: String? = null,
+    val errorRaw: String? = null,
     val successMessage: String? = null,
     val mediaInfo: MediaInfoState? = null,
     val mode: DownloadMode = DownloadMode.VIDEO,
-    val selectedQuality: QualityOption = QualityOption("أفضل جودة", null),
+    val selectedHeight: Int? = null,
     val selectedAudioFormat: String = "mp3"
 )
 
@@ -59,7 +61,8 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 url = newUrl,
-                errorMessage = null,
+                errorSummary = null,
+                errorRaw = null,
                 successMessage = null,
                 mediaInfo = if (urlChanged) null else it.mediaInfo
             )
@@ -70,12 +73,9 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
             if (cleaned != lastFetchedUrl) {
                 autoFetchJob = viewModelScope.launch {
-                    if (!fetchImmediately) {
-                        delay(700)
-                    }
-                    // انتظر لحظة إضافية إن كان المحرك ما يزال يتهيأ
+                    if (!fetchImmediately) delay(650)
                     var attempts = 0
-                    while (!MediaSaverApp.engineReady.value && attempts < 20) {
+                    while (!MediaSaverApp.engineReady.value && attempts < 25) {
                         delay(500)
                         attempts++
                     }
@@ -88,25 +88,34 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setMode(mode: DownloadMode) {
-        _uiState.update { it.copy(mode = mode, errorMessage = null, successMessage = null) }
+        _uiState.update {
+            it.copy(mode = mode, errorSummary = null, errorRaw = null, successMessage = null)
+        }
     }
 
-    fun selectQuality(option: QualityOption) {
-        _uiState.update { it.copy(selectedQuality = option) }
+    fun selectHeight(height: Int?) {
+        _uiState.update { it.copy(selectedHeight = height) }
     }
 
     fun selectAudioFormat(format: String) {
         _uiState.update { it.copy(selectedAudioFormat = format) }
     }
 
+    private fun formatSize(bytes: Long?): String? {
+        if (bytes == null || bytes <= 0L) return null
+        val mb = bytes / (1024.0 * 1024.0)
+        return if (mb >= 1000) "%.1f GB".format(mb / 1024.0) else "%.0f MB".format(mb)
+    }
+
     fun fetchMediaInfo(isAuto: Boolean = false) {
+        val s = stringsFor(AppPrefs.language.value)
         val rawUrl = _uiState.value.url.trim()
         if (rawUrl.isBlank()) {
-            if (!isAuto) _uiState.update { it.copy(errorMessage = "الرجاء لصق رابط صالح أولاً") }
+            if (!isAuto) _uiState.update { it.copy(errorSummary = s.errEmptyUrl, errorRaw = null) }
             return
         }
         if (!MediaSaverApp.engineReady.value) {
-            if (!isAuto) _uiState.update { it.copy(errorMessage = "جاري تهيئة محرك التحميل، انتظر لحظات وأعد المحاولة") }
+            if (!isAuto) _uiState.update { it.copy(errorSummary = s.errEngineNotReady, errorRaw = null) }
             return
         }
 
@@ -115,7 +124,8 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
             _uiState.update {
                 it.copy(
                     isFetchingInfo = true,
-                    errorMessage = null,
+                    errorSummary = null,
+                    errorRaw = null,
                     successMessage = null
                 )
             }
@@ -127,20 +137,38 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                     YoutubeDL.getInstance().getInfo(request)
                 }
 
-                val heights = info.formats
-                    ?.mapNotNull { it.height }
-                    ?.filter { it in listOf(2160, 1440, 1080, 720, 480, 360, 240) }
-                    ?.distinct()
-                    ?.sortedDescending()
-                    .orEmpty()
+                val targetHeights = listOf(2160, 1440, 1080, 720, 480, 360, 240)
+                val formats = info.formats.orEmpty()
+                val bestAudioBytes = formats
+                    .filter { it.vcodec == "none" && (it.fileSize > 0 || it.fileSizeApproximate > 0) }
+                    .maxOfOrNull { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
+                    ?: 0L
+
+                val qualityMap = linkedMapOf<Int, Long?>()
+                for (h in targetHeights) {
+                    val matching = formats.filter { it.height == h }
+                    if (matching.isNotEmpty()) {
+                        val bestSize = matching.mapNotNull { fmt ->
+                            val sz = when {
+                                fmt.fileSize > 0 -> fmt.fileSize
+                                fmt.fileSizeApproximate > 0 -> fmt.fileSizeApproximate
+                                else -> null
+                            }
+                            if (sz != null && fmt.acodec == "none") sz + bestAudioBytes else sz
+                        }.maxOrNull()
+                        qualityMap[h] = bestSize
+                    }
+                }
 
                 val qualityOptions = buildList {
-                    add(QualityOption("أفضل جودة", null))
-                    if (heights.isNotEmpty()) {
-                        heights.forEach { h -> add(QualityOption("${h}p", h)) }
+                    add(QualityOption(null, null))
+                    if (qualityMap.isNotEmpty()) {
+                        qualityMap.forEach { (h, sz) ->
+                            add(QualityOption(h, formatSize(sz)))
+                        }
                     } else {
                         listOf(1080, 720, 480, 360).forEach { h ->
-                            add(QualityOption("${h}p", h))
+                            add(QualityOption(h, null))
                         }
                     }
                 }
@@ -149,20 +177,28 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                     it.copy(
                         isFetchingInfo = false,
                         mediaInfo = MediaInfoState(
-                            title = info.title ?: "مقطع فيديو",
+                            title = info.title ?: "Media",
                             uploader = info.uploader ?: "",
+                            thumbnailUrl = info.thumbnail?.takeIf { u -> u.isNotBlank() },
                             durationSeconds = info.duration,
                             qualities = qualityOptions
                         ),
-                        selectedQuality = qualityOptions.first()
+                        selectedHeight = qualityOptions.drop(1).firstOrNull()?.height
                     )
                 }
             } catch (e: Exception) {
                 lastFetchedUrl = ""
+                val raw = e.localizedMessage ?: "Fetch error"
+                val summary = when {
+                    raw.contains("login required", true) || raw.contains("rate-limit", true) -> s.errLoginRequired
+                    raw.contains("older than 90 days", true) -> s.errOutdatedEngine
+                    else -> s.errFetchFailed
+                }
                 _uiState.update {
                     it.copy(
                         isFetchingInfo = false,
-                        errorMessage = "تعذّر جلب الدقات تلقائياً: ${e.localizedMessage ?: "تحقق من الرابط أو حدّث المحرك"}"
+                        errorSummary = summary,
+                        errorRaw = raw
                     )
                 }
             }
@@ -170,30 +206,32 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun startBackgroundDownload() {
+        val s = stringsFor(AppPrefs.language.value)
         val state = _uiState.value
         val rawUrl = state.url.trim()
         if (rawUrl.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "الرجاء إدخال رابط الوسائط أولاً") }
+            _uiState.update { it.copy(errorSummary = s.errEmptyUrl, errorRaw = null) }
             return
         }
         if (!MediaSaverApp.engineReady.value) {
-            _uiState.update { it.copy(errorMessage = "جاري تهيئة محرك التحميل، انتظر لحظات") }
+            _uiState.update { it.copy(errorSummary = s.errEngineNotReady, errorRaw = null) }
             return
         }
 
         val isAudio = state.mode == DownloadMode.AUDIO
+        val qualityLabel = if (state.selectedHeight != null) "${state.selectedHeight}p" else s.bestQuality
         val modeLabel = if (isAudio) {
-            "صوت ${state.selectedAudioFormat.uppercase()}"
+            "${s.badgeAudio} ${state.selectedAudioFormat.uppercase()}"
         } else {
-            "فيديو ${state.selectedQuality.label}"
+            "${s.badgeVideo} $qualityLabel"
         }
 
         val intent = Intent(getApplication(), DownloadService::class.java).apply {
             action = DownloadService.ACTION_START
             putExtra(DownloadService.EXTRA_URL, rawUrl)
-            putExtra(DownloadService.EXTRA_TITLE, state.mediaInfo?.title ?: "مقطع وسائط")
+            putExtra(DownloadService.EXTRA_TITLE, state.mediaInfo?.title ?: "Media")
             putExtra(DownloadService.EXTRA_IS_AUDIO, isAudio)
-            putExtra(DownloadService.EXTRA_HEIGHT, state.selectedQuality.height ?: -1)
+            putExtra(DownloadService.EXTRA_HEIGHT, state.selectedHeight ?: -1)
             putExtra(DownloadService.EXTRA_AUDIO_FORMAT, state.selectedAudioFormat)
             putExtra(DownloadService.EXTRA_MODE_LABEL, modeLabel)
         }
@@ -207,26 +245,19 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         getApplication<Application>().startService(intent)
     }
 
-    fun removeHistoryItem(id: String) {
-        HistoryStore.removeRecord(id)
-    }
+    fun removeHistoryItem(id: String) = HistoryStore.removeRecord(id)
 
-    fun clearHistory() {
-        HistoryStore.clearAll()
-    }
+    fun clearHistory() = HistoryStore.clearAll()
 
-    fun updateEngine() {
+    fun updateEngineNow() {
+        val s = stringsFor(AppPrefs.language.value)
         if (!MediaSaverApp.engineReady.value) {
-            _uiState.update { it.copy(errorMessage = "انتظر اكتمال التهيئة أولاً") }
+            _uiState.update { it.copy(errorSummary = s.errEngineNotReady, errorRaw = null) }
             return
         }
         viewModelScope.launch {
             _uiState.update {
-                it.copy(
-                    isUpdatingEngine = true,
-                    errorMessage = null,
-                    successMessage = null
-                )
+                it.copy(isUpdatingEngine = true, errorSummary = null, errorRaw = null, successMessage = null)
             }
             try {
                 val status = withContext(Dispatchers.IO) {
@@ -235,17 +266,19 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                         YoutubeDL.UpdateChannel.NIGHTLY
                     )
                 }
+                AppPrefs.setLastUpdateMs(System.currentTimeMillis())
                 _uiState.update {
                     it.copy(
                         isUpdatingEngine = false,
-                        successMessage = "حالة تحديث المحرك: ${status?.name ?: "مكتمل"}"
+                        successMessage = "${s.updateDonePrefix} ${status?.name ?: "OK"}"
                     )
                 }
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
                         isUpdatingEngine = false,
-                        errorMessage = "تعذّر تحديث المحرك: ${e.localizedMessage ?: "خطأ في الاتصال"}"
+                        errorSummary = s.updateFailed,
+                        errorRaw = e.localizedMessage
                     )
                 }
             }

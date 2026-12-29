@@ -33,7 +33,8 @@ data class DownloadProgressState(
     val progress: Float = 0f,
     val statusText: String = "",
     val activeTitle: String = "",
-    val errorMessage: String? = null,
+    val errorSummary: String? = null,
+    val errorRaw: String? = null,
     val successMessage: String? = null
 )
 
@@ -46,11 +47,14 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        AppPrefs.init(this)
+        HistoryStore.init(this)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannels()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val s = stringsFor(AppPrefs.language.value)
         when (intent?.action) {
             ACTION_CANCEL -> {
                 activeProcessId?.let { pid ->
@@ -66,7 +70,7 @@ class DownloadService : Service() {
 
             ACTION_START -> {
                 val url = intent.getStringExtra(EXTRA_URL).orEmpty()
-                val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "مقطع وسائط" }
+                val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Media" }
                 val isAudio = intent.getBooleanExtra(EXTRA_IS_AUDIO, false)
                 val qualityHeight = intent.getIntExtra(EXTRA_HEIGHT, -1).takeIf { it > 0 }
                 val audioFormat = intent.getStringExtra(EXTRA_AUDIO_FORMAT).orEmpty().ifBlank { "mp3" }
@@ -76,7 +80,7 @@ class DownloadService : Service() {
                     return START_NOT_STICKY
                 }
 
-                startForegroundSafely(buildProgressNotification(title, 0, "جاري بدء التحميل..."))
+                startForegroundSafely(buildProgressNotification(title, 0, s.notifStarting, s.cancelBtn))
                 launchDownload(url, title, isAudio, qualityHeight, audioFormat, modeLabel)
             }
         }
@@ -90,7 +94,6 @@ class DownloadService : Service() {
                 NOTIF_ID_PROGRESS,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-
             )
         } else {
             startForeground(NOTIF_ID_PROGRESS, notification)
@@ -105,13 +108,14 @@ class DownloadService : Service() {
         audioFormat: String,
         modeLabel: String
     ) {
+        val s = stringsFor(AppPrefs.language.value)
         val processId = UUID.randomUUID().toString()
         activeProcessId = processId
 
         _state.value = DownloadProgressState(
             isDownloading = true,
             progress = 0f,
-            statusText = "جاري بدء التحميل...",
+            statusText = s.notifStarting,
             activeTitle = title
         )
 
@@ -149,19 +153,16 @@ class DownloadService : Service() {
                 var lastNotifTime = 0L
                 YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
                     val clamped = progress.coerceIn(0f, 100f)
-                    val cleanLine = if (line.isNotBlank()) line.take(90) else "جاري التحميل..."
+                    val cleanLine = if (line.isNotBlank()) line.take(90) else s.notifDownloading
                     _state.update {
-                        it.copy(
-                            progress = clamped,
-                            statusText = cleanLine
-                        )
+                        it.copy(progress = clamped, statusText = cleanLine)
                     }
                     val now = System.currentTimeMillis()
                     if (now - lastNotifTime > 700L || clamped >= 100f) {
                         lastNotifTime = now
                         notificationManager.notify(
                             NOTIF_ID_PROGRESS,
-                            buildProgressNotification(title, clamped.toInt(), cleanLine)
+                            buildProgressNotification(title, clamped.toInt(), cleanLine, s.cancelBtn)
                         )
                     }
                 }
@@ -172,7 +173,7 @@ class DownloadService : Service() {
                     ?: outputDir.listFiles()?.filter { it.isFile }?.maxByOrNull { it.lastModified() }
 
                 val savedPath = newFile?.absolutePath ?: outputDir.absolutePath
-                val displayTitle = if (title != "مقطع وسائط") title else (newFile?.nameWithoutExtension ?: title)
+                val displayTitle = if (title != "Media") title else (newFile?.nameWithoutExtension ?: title)
 
                 MediaScannerConnection.scanFile(
                     applicationContext,
@@ -186,6 +187,7 @@ class DownloadService : Service() {
                         title = displayTitle,
                         url = url,
                         modeLabel = modeLabel,
+                        isAudio = isAudio,
                         filePath = savedPath
                     )
                 )
@@ -193,24 +195,31 @@ class DownloadService : Service() {
                 _state.value = DownloadProgressState(
                     isDownloading = false,
                     progress = 100f,
-                    statusText = "اكتمل التحميل بنجاح",
+                    statusText = s.notifCompleted,
                     activeTitle = displayTitle,
-                    successMessage = "تم الحفظ في Downloads/MediaSaver"
+                    successMessage = s.savedMsg
                 )
-                notifyCompleted(displayTitle)
+                notifyCompleted(displayTitle, s.notifCompleted)
             } catch (e: Exception) {
-                val msg = e.localizedMessage ?: "فشل التحميل"
-                val isCancelled = msg.contains("cancel", ignoreCase = true) ||
-                    msg.contains("destroyed", ignoreCase = true)
+                val raw = e.localizedMessage ?: "Download failed"
+                val isCancelled = raw.contains("cancel", ignoreCase = true) ||
+                    raw.contains("destroyed", ignoreCase = true)
+                val summary = when {
+                    isCancelled -> s.errCancelled
+                    raw.contains("login required", true) || raw.contains("rate-limit", true) -> s.errLoginRequired
+                    raw.contains("older than 90 days", true) -> s.errOutdatedEngine
+                    else -> s.errDownloadFailed
+                }
                 _state.value = DownloadProgressState(
                     isDownloading = false,
                     progress = 0f,
-                    statusText = if (isCancelled) "تم إلغاء التحميل" else "توقفت العملية",
+                    statusText = summary,
                     activeTitle = title,
-                    errorMessage = if (isCancelled) "تم إلغاء التحميل" else "خطأ أثناء التحميل: $msg"
+                    errorSummary = summary,
+                    errorRaw = if (isCancelled) null else raw
                 )
                 if (!isCancelled) {
-                    notifyError(title, msg)
+                    notifyError(title, summary, s.notifFailed)
                 }
             } finally {
                 activeProcessId = null
@@ -222,24 +231,28 @@ class DownloadService : Service() {
 
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val s = stringsFor(AppPrefs.language.value)
             val progressChannel = NotificationChannel(
                 CHANNEL_PROGRESS,
-                "تقدم التحميل",
+                s.notifProgressChannel,
                 NotificationManager.IMPORTANCE_LOW
-            ).apply { description = "يعرض نسبة التحميل في الخلفية" }
-
+            )
             val doneChannel = NotificationChannel(
                 CHANNEL_DONE,
-                "التحميلات المكتملة",
+                s.notifDoneChannel,
                 NotificationManager.IMPORTANCE_DEFAULT
-            ).apply { description = "إشعارات اكتمال أو فشل التحميل" }
-
+            )
             notificationManager.createNotificationChannel(progressChannel)
             notificationManager.createNotificationChannel(doneChannel)
         }
     }
 
-    private fun buildProgressNotification(title: String, progress: Int, status: String): Notification {
+    private fun buildProgressNotification(
+        title: String,
+        progress: Int,
+        status: String,
+        cancelLabel: String
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -262,21 +275,20 @@ class DownloadService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
-            .addAction(0, "إلغاء", cancelIntent)
+            .addAction(0, cancelLabel, cancelIntent)
             .build()
     }
 
-    private fun notifyCompleted(title: String) {
+    private fun notifyCompleted(title: String, header: String) {
         val openIntent = PendingIntent.getActivity(
             this,
             2,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
         val notif = NotificationCompat.Builder(this, CHANNEL_DONE)
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle("اكتمل التحميل")
+            .setContentTitle(header)
             .setContentText(title)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
@@ -284,11 +296,11 @@ class DownloadService : Service() {
         notificationManager.notify(NOTIF_ID_RESULT + (System.currentTimeMillis() % 1000).toInt(), notif)
     }
 
-    private fun notifyError(title: String, error: String) {
+    private fun notifyError(title: String, summary: String, header: String) {
         val notif = NotificationCompat.Builder(this, CHANNEL_DONE)
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle("فشل تحميل: $title")
-            .setContentText(error.take(100))
+            .setContentTitle("$header: $title")
+            .setContentText(summary)
             .setAutoCancel(true)
             .build()
         notificationManager.notify(NOTIF_ID_RESULT + (System.currentTimeMillis() % 1000).toInt(), notif)
@@ -320,7 +332,7 @@ class DownloadService : Service() {
         val state: StateFlow<DownloadProgressState> = _state.asStateFlow()
 
         fun clearMessages() {
-            _state.update { it.copy(errorMessage = null, successMessage = null) }
+            _state.update { it.copy(errorSummary = null, errorRaw = null, successMessage = null) }
         }
     }
 }
