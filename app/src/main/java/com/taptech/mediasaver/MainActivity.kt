@@ -359,7 +359,7 @@ private fun DockTabItem(
 @Composable
 fun DownloaderTab(viewModel: DownloaderViewModel, s: AppStrings) {
     val state by viewModel.uiState.collectAsState()
-    val tasks by viewModel.tasks.collectAsState()
+    val dlState by viewModel.downloadState.collectAsState()
     val clipboardManager = LocalClipboardManager.current
     var showRawError by remember { mutableStateOf(false) }
 
@@ -504,8 +504,8 @@ fun DownloaderTab(viewModel: DownloaderViewModel, s: AppStrings) {
                     .clip(RoundedCornerShape(22.dp))
                     .background(GlassCard)
                     .border(
-                        width = if (tasks.any { it.status == TaskStatus.DOWNLOADING }) 2.dp else 1.dp,
-                        color = if (tasks.any { it.status == TaskStatus.DOWNLOADING }) AccentCyan.copy(alpha = 0.75f) else GlassBorder,
+                        width = if (dlState.isDownloading) 2.dp else 1.dp,
+                        color = if (dlState.isDownloading) AccentCyan.copy(alpha = 0.75f) else GlassBorder,
                         shape = RoundedCornerShape(22.dp)
                     )
                     .padding(10.dp),
@@ -570,7 +570,7 @@ fun DownloaderTab(viewModel: DownloaderViewModel, s: AppStrings) {
         }
 
         // Format & Quality Selector (hidden for direct non-media files)
-        if (!state.isDirectFile) {
+        if (!state.isDirectFile && !dlState.isDownloading) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -663,105 +663,82 @@ fun DownloaderTab(viewModel: DownloaderViewModel, s: AppStrings) {
             }
         }
 
-        // Always-available Download / Add-to-Queue Button
-        val activeLabel = when {
-            state.isDirectFile -> s.downloadFile
-            state.mode == DownloadMode.AUDIO -> "${s.downloadAudio} (${state.selectedAudioFormat.uppercase()})"
-            else -> {
-                val q = if (state.selectedHeight != null) "${state.selectedHeight}p" else s.bestQuality
-                "${s.downloadVideo} ($q)"
-            }
-        }
-        Button(
-            onClick = { viewModel.startBackgroundDownload() },
-            enabled = state.url.isNotBlank() && !state.isFetchingInfo,
-            shape = RoundedCornerShape(18.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color(0xFF00211B)),
-            modifier = Modifier.fillMaxWidth().height(54.dp)
-        ) {
-            Icon(Icons.Default.Download, null)
-            Spacer(Modifier.width(8.dp))
-            Text(activeLabel, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
-        }
-
-        // Multi-download Queue Cards (up to 2 concurrent + waiting queue)
-        tasks.forEach { task ->
-            val isRunning = task.status == TaskStatus.DOWNLOADING
-            val isQueued = task.status == TaskStatus.QUEUED
-            val isDone = task.status == TaskStatus.COMPLETED
-            val isFail = task.status == TaskStatus.FAILED
-            val accent = when (task.status) {
-                TaskStatus.DOWNLOADING -> AccentCyan
-                TaskStatus.COMPLETED -> AccentTeal
-                TaskStatus.FAILED -> Color(0xFFEF4444)
-                TaskStatus.QUEUED -> Color(0xFFF59E0B)
-                TaskStatus.CANCELLED -> TextMuted
-            }
+        // Ultra-Clean Modern Download Progress Card (NO raw logs!)
+        if (dlState.isDownloading) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(22.dp))
                     .background(GlassCard)
-                    .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                Text(
+                    text = "${dlState.progress.toInt()}%",
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = AccentCyan
+                )
+
+                LinearProgressIndicator(
+                    progress = { (dlState.progress / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(8.dp)),
+                    color = AccentCyan,
+                    trackColor = Color(0x44FFFFFF)
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = task.title,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(end = 8.dp)
-                    )
-                    if (isRunning) {
-                        Text("${task.progress.toInt()}%", fontWeight = FontWeight.ExtraBold, color = AccentCyan, fontSize = 14.sp)
-                    } else if (isQueued) {
-                        Text("...", fontWeight = FontWeight.Bold, color = accent, fontSize = 14.sp)
-                    } else if (isDone) {
-                        Text("✓", fontWeight = FontWeight.ExtraBold, color = AccentTeal, fontSize = 16.sp)
+                    Column(horizontalAlignment = Alignment.Start) {
+                        Text(s.speedLabel, fontSize = 11.sp, color = TextMuted)
+                        Text(dlState.speedText, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                     }
-                    IconButton(
-                        onClick = {
-                            if (isRunning || isQueued) viewModel.cancelTask(task.id) else viewModel.dismissTask(task.id)
-                        },
-                        modifier = Modifier.size(28.dp)
-                    ) {
-                        Icon(Icons.Default.Clear, null, tint = TextMuted, modifier = Modifier.size(16.dp))
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(s.sizeLabel, fontSize = 11.sp, color = TextMuted)
+                        Text(dlState.sizeText, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                     }
                 }
 
-                if (isRunning || isQueued) {
-                    LinearProgressIndicator(
-                        progress = { (task.progress / 100f).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(6.dp)),
-                        color = accent,
-                        trackColor = Color(0x44FFFFFF)
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("${s.speedLabel}: ${task.speedText}", fontSize = 12.sp, color = TextPrimary, fontWeight = FontWeight.Medium)
-                        Text("${s.sizeLabel}: ${task.sizeText}", fontSize = 12.sp, color = TextPrimary, fontWeight = FontWeight.Medium)
-                    }
-                } else if (isDone) {
-                    Text("${s.savedPrefix} ${AppPrefs.saveLocationLabel.value}", fontSize = 12.sp, color = AccentTeal)
-                } else if (isFail && task.errorSummary != null) {
-                    Text(task.errorSummary, fontSize = 12.sp, color = Color(0xFFFECACA))
+                OutlinedButton(
+                    onClick = { viewModel.cancelDownload() },
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth(0.55f)
+                ) {
+                    Text(s.cancelBtn, fontWeight = FontWeight.Bold)
                 }
+            }
+        } else {
+            val activeLabel = when {
+                state.isDirectFile -> s.downloadFile
+                state.mode == DownloadMode.AUDIO -> "${s.downloadAudio} (${state.selectedAudioFormat.uppercase()})"
+                else -> {
+                    val q = if (state.selectedHeight != null) "${state.selectedHeight}p" else s.bestQuality
+                    "${s.downloadVideo} ($q)"
+                }
+            }
+            Button(
+                onClick = { viewModel.startBackgroundDownload() },
+                enabled = state.url.isNotBlank() && !state.isFetchingInfo,
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color(0xFF00211B)),
+                modifier = Modifier.fillMaxWidth().height(54.dp)
+            ) {
+                Icon(Icons.Default.Download, null)
+                Spacer(Modifier.width(8.dp))
+                Text(activeLabel, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
             }
         }
 
         // Clean Error Card with collapsible details
-        val errSummary = state.errorSummary
-        val errRaw = state.errorRaw
+        val errSummary = state.errorSummary ?: dlState.errorSummary
+        val errRaw = state.errorRaw ?: dlState.errorRaw
         if (errSummary != null) {
             Column(
                 modifier = Modifier
@@ -788,7 +765,7 @@ fun DownloaderTab(viewModel: DownloaderViewModel, s: AppStrings) {
             }
         }
 
-        val successMsg = state.successMessage
+        val successMsg = state.successMessage ?: dlState.successMessage
         if (successMsg != null) {
             Box(
                 modifier = Modifier
@@ -924,6 +901,19 @@ fun SettingsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                // Auto-update switch
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(s.autoUpdateLabel, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(s.autoUpdateSub, fontSize = 11.sp, color = TextMuted)
+                    }
+                    Switch(checked = autoUpdate, onCheckedChange = onToggleAutoUpdate)
+                }
+
                 // Save Folder section
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -952,6 +942,18 @@ fun SettingsDialog(
                         Text(s.changeFolderBtn, fontSize = 12.sp)
                     }
                 }
+
+                // Manual Engine Update
+                OutlinedButton(
+                    onClick = onUpdateNow,
+                    enabled = !isUpdating,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Refresh, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isUpdating) s.statusUpdating else s.updateNowBtn)
+                }
+
                 // Language picker
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(s.languageLabel, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)

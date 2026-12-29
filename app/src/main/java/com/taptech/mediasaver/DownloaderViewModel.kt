@@ -56,7 +56,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     private val _uiState = MutableStateFlow(DownloaderUiState())
     val uiState: StateFlow<DownloaderUiState> = _uiState.asStateFlow()
 
-    val tasks: StateFlow<List<DownloadTaskState>> = DownloadService.tasks
+    val downloadState: StateFlow<DownloadProgressState> = DownloadService.state
     val history: StateFlow<List<DownloadRecord>> = HistoryStore.history
 
     private var lastFetchedUrl: String = ""
@@ -84,7 +84,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                 mediaInfo = if (urlChanged) null else it.mediaInfo
             )
         }
-        // queue keeps its own task messages
+        DownloadService.clearMessages()
 
         autoFetchJob?.cancel()
         if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
@@ -191,7 +191,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                         jsonReq.addOption("--dump-single-json")
                         val response = YoutubeDL.getInstance().execute(jsonReq)
                         if (response.out.isNotBlank()) {
-                            val cacheFile = File(getApplication<Application>().cacheDir, "info_${rawUrl.hashCode()}.json")
+                            val cacheFile = File(getApplication<Application>().cacheDir, "last_info.json")
                             cacheFile.writeText(response.out)
                             savedJsonPath = cacheFile.absolutePath
                         }
@@ -310,15 +310,12 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         ContextCompat.startForegroundService(getApplication(), intent)
     }
 
-    fun cancelTask(taskId: String) {
+    fun cancelDownload() {
         val intent = Intent(getApplication(), DownloadService::class.java).apply {
             action = DownloadService.ACTION_CANCEL
-            putExtra(DownloadService.EXTRA_TASK_ID, taskId)
         }
         getApplication<Application>().startService(intent)
     }
-
-    fun dismissTask(taskId: String) = DownloadService.dismissTask(taskId)
 
     fun removeHistoryItem(id: String) = HistoryStore.removeRecord(id)
 
