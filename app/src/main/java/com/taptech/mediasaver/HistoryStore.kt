@@ -8,13 +8,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+enum class MediaItemType { VIDEO, AUDIO, FILE }
+
 data class DownloadRecord(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
     val url: String,
     val modeLabel: String,
-    val isAudio: Boolean = false,
-    val filePath: String,
+    val itemType: MediaItemType = MediaItemType.VIDEO,
+    val filePath: String, // filesystem path OR content:// URI
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -58,17 +60,21 @@ object HistoryStore {
             buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
+                    val typeStr = obj.optString("itemType", "")
                     val mode = obj.optString("modeLabel", "MP4")
+                    val resolvedType = when (typeStr) {
+                        "AUDIO" -> MediaItemType.AUDIO
+                        "FILE" -> MediaItemType.FILE
+                        "VIDEO" -> MediaItemType.VIDEO
+                        else -> if (obj.optBoolean("isAudio", false)) MediaItemType.AUDIO else MediaItemType.VIDEO
+                    }
                     add(
                         DownloadRecord(
                             id = obj.optString("id", UUID.randomUUID().toString()),
                             title = obj.optString("title", "Media"),
                             url = obj.optString("url", ""),
                             modeLabel = mode,
-                            isAudio = obj.optBoolean(
-                                "isAudio",
-                                mode.contains("MP3", true) || mode.contains("M4A", true) || mode.contains("صوت")
-                            ),
+                            itemType = resolvedType,
                             filePath = obj.optString("filePath", ""),
                             timestampMs = obj.optLong("timestampMs", System.currentTimeMillis())
                         )
@@ -89,7 +95,7 @@ object HistoryStore {
                     put("title", rec.title)
                     put("url", rec.url)
                     put("modeLabel", rec.modeLabel)
-                    put("isAudio", rec.isAudio)
+                    put("itemType", rec.itemType.name)
                     put("filePath", rec.filePath)
                     put("timestampMs", rec.timestampMs)
                 }
