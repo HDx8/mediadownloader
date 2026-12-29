@@ -616,7 +616,7 @@ fun DownloaderTab(viewModel: DownloaderViewModel, lang: AppLanguage, s: AppStrin
             }
         }
 
- // Clean Error Card
+        // Clean Error Card
         val errSummary = state.errorSummary
         if (errSummary != null) {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
@@ -637,7 +637,10 @@ fun DownloaderTab(viewModel: DownloaderViewModel, lang: AppLanguage, s: AppStrin
                     }
                 }
             }
-      }
+        }
+    }
+}
+
 @Composable
 fun HistoryTab(
     history: List<DownloadRecord>,
