@@ -82,7 +82,7 @@ data class AppStrings(
 
 fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
     AppLanguage.AR -> AppStrings(
-        appTitle = "محمّل الوسائط",
+        appTitle = "Thunder",
         statusReady = "جاهز",
         statusInit = "جاري التهيئة...",
         statusUpdating = "جاري التحديث...",
@@ -138,7 +138,7 @@ fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
     )
 
     AppLanguage.EN -> AppStrings(
-        appTitle = "MediaSaver",
+        appTitle = "Thunder",
         statusReady = "Ready",
         statusInit = "Initializing...",
         statusUpdating = "Updating...",
@@ -194,7 +194,7 @@ fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
     )
 
     AppLanguage.ZH -> AppStrings(
-        appTitle = "MediaSaver",
+        appTitle = "Thunder",
         statusReady = "就绪",
         statusInit = "初始化中...",
         statusUpdating = "更新中...",
@@ -250,7 +250,7 @@ fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
     )
 
     AppLanguage.ES -> AppStrings(
-        appTitle = "MediaSaver",
+        appTitle = "Thunder",
         statusReady = "Listo",
         statusInit = "Iniciando...",
         statusUpdating = "Actualizando...",
@@ -306,7 +306,7 @@ fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
     )
 
     AppLanguage.DE -> AppStrings(
-        appTitle = "MediaSaver",
+        appTitle = "Thunder",
         statusReady = "Bereit",
         statusInit = "Startet...",
         statusUpdating = "Aktualisiert...",
@@ -362,7 +362,7 @@ fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
     )
 
     AppLanguage.TR -> AppStrings(
-        appTitle = "MediaSaver",
+        appTitle = "Thunder",
         statusReady = "Hazır",
         statusInit = "Başlatılıyor...",
         statusUpdating = "Güncelleniyor...",

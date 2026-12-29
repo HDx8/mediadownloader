@@ -27,33 +27,45 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
-data class DownloadProgressState(
-    val isDownloading: Boolean = false,
+enum class TaskStatus { QUEUED, DOWNLOADING, PAUSED, COMPLETED, FAILED, CANCELLED }
+enum class ConflictPolicy { OVERWRITE, DUPLICATE }
+
+data class DownloadTaskState(
+    val id: String,
+    val url: String,
+    val title: String,
+    val modeLabel: String,
+    val isDirectFile: Boolean = false,
+    val isAudio: Boolean = false,
+    val height: Int? = null,
+    val audioFormat: String = "mp3",
+    val cachedInfoPath: String? = null,
+    val conflictPolicy: ConflictPolicy = ConflictPolicy.DUPLICATE,
+    val status: TaskStatus = TaskStatus.QUEUED,
     val progress: Float = 0f,
     val speedText: String = "—",
     val sizeText: String = "—",
-    val activeTitle: String = "",
     val errorSummary: String? = null,
-    val errorRaw: String? = null,
-    val successMessage: String? = null
+    val errorRaw: String? = null
 )
 
 class DownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val concurrencyLimit = Semaphore(MAX_CONCURRENT)
+    private val pausedIds = ConcurrentHashMap.newKeySet<String>()
+    private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
+    private val activeConnections = ConcurrentHashMap<String, HttpURLConnection>()
     private lateinit var notificationManager: NotificationManager
-
-    @Volatile
-    private var activeProcessId: String? = null
-
-    @Volatile
-    private var isCancelRequested: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -64,23 +76,50 @@ class DownloadService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val s = stringsFor(AppPrefs.language.value)
         when (intent?.action) {
-            ACTION_CANCEL -> {
-                isCancelRequested = true
-                activeProcessId?.let { pid ->
-                    serviceScope.launch {
-                        try {
-                            YoutubeDL.getInstance().destroyProcessById(pid)
-                        } catch (_: Exception) {
-                        }
-                    }
+            ACTION_PAUSE -> {
+                val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return START_NOT_STICKY
+                pausedIds.add(taskId)
+                activeConnections.remove(taskId)?.disconnect()
+                serviceScope.launch {
+                    try {
+                        YoutubeDL.getInstance().destroyProcessById(taskId)
+                    } catch (_: Exception) { }
                 }
-                return START_NOT_STICKY
+                updateTask(taskId) { it.copy(status = TaskStatus.PAUSED, speedText = "—") }
+                refreshForegroundNotification()
+            }
+
+            ACTION_RESUME -> {
+                val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return START_NOT_STICKY
+                val task = _tasks.value.firstOrNull { it.id == taskId } ?: return START_NOT_STICKY
+                if (task.status == TaskStatus.DOWNLOADING || task.status == TaskStatus.QUEUED) {
+                    return START_NOT_STICKY
+                }
+                pausedIds.remove(taskId)
+                cancelledIds.remove(taskId)
+                updateTask(taskId) { it.copy(status = TaskStatus.QUEUED, errorSummary = null, errorRaw = null) }
+                startForegroundSafely(buildSummaryNotification())
+                enqueueTaskExecution(task)
+            }
+
+            ACTION_CANCEL -> {
+                val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return START_NOT_STICKY
+                cancelledIds.add(taskId)
+                pausedIds.remove(taskId)
+                activeConnections.remove(taskId)?.disconnect()
+                serviceScope.launch {
+                    try {
+                        YoutubeDL.getInstance().destroyProcessById(taskId)
+                    } catch (_: Exception) { }
+                }
+                updateTask(taskId) { it.copy(status = TaskStatus.CANCELLED, speedText = "—") }
+                refreshForegroundNotification()
+                stopIfAllIdle()
             }
 
             ACTION_START -> {
-                val url = intent.getStringExtra(EXTRA_URL).orEmpty()
+                val url = intent.getStringExtra(EXTRA_URL).orEmpty().trim()
                 val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Media" }
                 val isDirectFile = intent.getBooleanExtra(EXTRA_IS_DIRECT_FILE, false)
                 val isAudio = intent.getBooleanExtra(EXTRA_IS_AUDIO, false)
@@ -88,42 +127,147 @@ class DownloadService : Service() {
                 val audioFormat = intent.getStringExtra(EXTRA_AUDIO_FORMAT).orEmpty().ifBlank { "mp3" }
                 val modeLabel = intent.getStringExtra(EXTRA_MODE_LABEL).orEmpty()
                 val cachedInfoPath = intent.getStringExtra(EXTRA_INFO_JSON_PATH)
-
-                if (url.isBlank() || _state.value.isDownloading) {
-                    return START_NOT_STICKY
-                }
-
-                isCancelRequested = false
-                startForegroundSafely(buildProgressNotification(title, 0, "—", s.cancelBtn))
-
-                if (isDirectFile) {
-                    launchDirectFileDownload(url, title, modeLabel)
+                val policyStr = intent.getStringExtra(EXTRA_CONFLICT_POLICY)
+                val conflictPolicy = if (policyStr == ConflictPolicy.OVERWRITE.name) {
+                    ConflictPolicy.OVERWRITE
                 } else {
-                    launchMediaDownload(
-                        url = url,
-                        title = title,
-                        isAudio = isAudio,
-                        height = qualityHeight,
-                        audioFormat = audioFormat,
-                        modeLabel = modeLabel,
-                        cachedInfoPath = cachedInfoPath
-                    )
+                    ConflictPolicy.DUPLICATE
                 }
+
+                if (url.isBlank()) return START_NOT_STICKY
+
+                val taskId = UUID.randomUUID().toString()
+                val newTask = DownloadTaskState(
+                    id = taskId,
+                    url = url,
+                    title = title,
+                    modeLabel = modeLabel,
+                    isDirectFile = isDirectFile,
+                    isAudio = isAudio,
+                    height = qualityHeight,
+                    audioFormat = audioFormat,
+                    cachedInfoPath = cachedInfoPath,
+                    conflictPolicy = conflictPolicy,
+                    status = TaskStatus.QUEUED
+                )
+                _tasks.update { listOf(newTask) + it.take(24) }
+                startForegroundSafely(buildSummaryNotification())
+                enqueueTaskExecution(newTask)
             }
         }
         return START_NOT_STICKY
     }
 
+    private fun enqueueTaskExecution(task: DownloadTaskState) {
+        serviceScope.launch {
+            concurrencyLimit.withPermit {
+                if (cancelledIds.contains(task.id)) {
+                    updateTask(task.id) { it.copy(status = TaskStatus.CANCELLED) }
+                    return@withPermit
+                }
+                if (pausedIds.contains(task.id)) {
+                    updateTask(task.id) { it.copy(status = TaskStatus.PAUSED) }
+                    return@withPermit
+                }
+                if (task.isDirectFile) {
+                    runDirectFileDownload(task)
+                } else {
+                    runMediaDownload(task)
+                }
+            }
+            refreshForegroundNotification()
+            stopIfAllIdle()
+        }
+    }
+
+    private fun updateTask(taskId: String, transform: (DownloadTaskState) -> DownloadTaskState) {
+        _tasks.update { list ->
+            list.map { if (it.id == taskId) transform(it) else it }
+        }
+    }
+
+    private fun stopIfAllIdle() {
+        val hasActive = _tasks.value.any {
+            it.status == TaskStatus.QUEUED ||
+                it.status == TaskStatus.DOWNLOADING ||
+                it.status == TaskStatus.PAUSED
+        }
+        if (!hasActive) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
     private fun startForegroundSafely(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIF_ID_PROGRESS,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIF_ID_PROGRESS,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIF_ID_PROGRESS, notification)
+            }
+        } catch (_: Exception) {
+            // If already foreground or OEM restricts startForeground transition, update notification directly
+            notificationManager.notify(NOTIF_ID_PROGRESS, notification)
+        }
+    }
+
+    private fun refreshForegroundNotification() {
+        val running = _tasks.value.any { it.status == TaskStatus.QUEUED || it.status == TaskStatus.DOWNLOADING }
+        if (running) {
+            notificationManager.notify(NOTIF_ID_PROGRESS, buildSummaryNotification())
+        }
+    }
+
+    private fun buildSummaryNotification(): Notification {
+        val s = stringsFor(AppPrefs.language.value)
+        val active = _tasks.value.filter { it.status == TaskStatus.DOWNLOADING }
+        val queued = _tasks.value.count { it.status == TaskStatus.QUEUED }
+        val avgProgress = if (active.isNotEmpty()) active.map { it.progress }.average().toInt() else 0
+
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val title = if (active.size == 1) active.first().title else "${active.size + queued} • ${s.notifDownloading}"
+        val text = if (active.size == 1) {
+            val t = active.first()
+            "$avgProgress% • ${t.speedText} • ${t.sizeText}"
         } else {
-            startForeground(NOTIF_ID_PROGRESS, notification)
+            "$avgProgress% (${active.size} active, $queued queued)"
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_PROGRESS)
+            .setSmallIcon(R.drawable.ic_stat_download)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setProgress(100, avgProgress, active.isEmpty() || avgProgress == 0)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openIntent)
+            .build()
+    }
+
+    private fun resolveTargetFile(dir: File, rawName: String, policy: ConflictPolicy): File {
+        val candidate = File(dir, rawName)
+        if (!candidate.exists()) return candidate
+        if (policy == ConflictPolicy.OVERWRITE) {
+            candidate.delete()
+            return candidate
+        }
+        val dot = rawName.lastIndexOf('.')
+        val base = if (dot > 0) rawName.substring(0, dot) else rawName
+        val ext = if (dot > 0) rawName.substring(dot) else ""
+        var index = 1
+        while (true) {
+            val alt = File(dir, "$base ($index)$ext")
+            if (!alt.exists()) return alt
+            index++
         }
     }
 
@@ -145,317 +289,314 @@ class DownloadService : Service() {
         }
     }
 
-    private fun launchDirectFileDownload(url: String, title: String, modeLabel: String) {
+    private fun runDirectFileDownload(task: DownloadTaskState) {
         val s = stringsFor(AppPrefs.language.value)
-        _state.value = DownloadProgressState(
-            isDownloading = true,
-            progress = 0f,
-            speedText = "—",
-            sizeText = "—",
-            activeTitle = title
-        )
+        updateTask(task.id) { it.copy(status = TaskStatus.DOWNLOADING, speedText = "—") }
+        refreshForegroundNotification()
 
-        serviceScope.launch {
-            var connection: HttpURLConnection? = null
-            try {
-                val useCustom = !AppPrefs.customTreeUri.value.isNullOrBlank()
-                val workDir = if (useCustom) cacheDir else AppPrefs.resolvePresetDirectory()
-                val fileName = if (title.isNotBlank() && title != "Media") title else UrlUtils.guessFileNameFromUrl(url)
-                val targetFile = File(workDir, fileName)
+        var connection: HttpURLConnection? = null
+        try {
+            val useCustom = !AppPrefs.customTreeUri.value.isNullOrBlank()
+            val workDir = if (useCustom) File(cacheDir, "direct_resumable").apply { mkdirs() } else AppPrefs.resolvePresetDirectory()
+            val rawName = if (task.title.isNotBlank() && task.title != "Media") task.title else UrlUtils.guessFileNameFromUrl(task.url)
+            val partFile = File(workDir, "${task.id}_$rawName.part")
+            var existingBytes = if (partFile.exists()) partFile.length() else 0L
 
-                connection = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15000
-                    readTimeout = 30000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "Mozilla/5.0")
-                    connect()
+            connection = (URL(task.url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 30000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+                if (existingBytes > 0L) {
+                    setRequestProperty("Range", "bytes=$existingBytes-")
                 }
+                connect()
+            }
+            activeConnections[task.id] = connection
 
-                val code = connection.responseCode
-                if (code !in 200..299) {
-                    throw RuntimeException("HTTP $code")
-                }
+            val code = connection.responseCode
+            val isResumed = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
+            if (code !in 200..299) {
+                throw RuntimeException("HTTP $code")
+            }
+            if (!isResumed) {
+                existingBytes = 0L
+            }
 
-                val totalBytes = connection.contentLengthLong
-                var downloadedBytes = 0L
-                var smoothedSpeed = 0.0
-                var lastSampleTime = System.currentTimeMillis()
-                var lastSampleBytes = 0L
-                var lastNotifTime = 0L
+            val contentLen = connection.contentLengthLong
+            val totalBytes = if (contentLen > 0L) existingBytes + contentLen else -1L
+            var downloadedBytes = existingBytes
 
-                connection.inputStream.use { input ->
-                    FileOutputStream(targetFile).use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        while (true) {
-                            if (isCancelRequested) throw InterruptedException("Cancelled")
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            downloadedBytes += read
+            // Rolling 2-second window for smooth, accurate speed
+            var windowStart = System.currentTimeMillis()
+            var windowBytes = 0L
+            var smoothedSpeed = 0.0
+            var lastNotifTime = 0L
 
-                            val now = System.currentTimeMillis()
-                            val dt = now - lastSampleTime
-                            if (dt >= 450L) {
-                                val instantSpeed = ((downloadedBytes - lastSampleBytes) * 1000.0) / dt
-                                smoothedSpeed = if (smoothedSpeed <= 0.0) instantSpeed else (0.7 * smoothedSpeed + 0.3 * instantSpeed)
-                                lastSampleTime = now
-                                lastSampleBytes = downloadedBytes
+            connection.inputStream.use { input ->
+                FileOutputStream(partFile, isResumed).use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (true) {
+                        if (pausedIds.contains(task.id) || cancelledIds.contains(task.id)) {
+                            throw InterruptedException("Stopped")
+                        }
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        downloadedBytes += read
+                        windowBytes += read
 
-                                val pct = if (totalBytes > 0L) (downloadedBytes * 100f / totalBytes).coerceIn(0f, 100f) else 0f
-                                val speedStr = UrlUtils.formatSpeed(smoothedSpeed)
-                                val sizeStr = if (totalBytes > 0L) {
-                                    "${UrlUtils.formatBytes(downloadedBytes)} / ${UrlUtils.formatBytes(totalBytes)}"
-                                } else {
-                                    UrlUtils.formatBytes(downloadedBytes)
-                                }
+                        val now = System.currentTimeMillis()
+                        val dt = now - windowStart
+                        if (dt >= 800L) {
+                            val currentSpeed = (windowBytes * 1000.0) / dt
+                            smoothedSpeed = if (smoothedSpeed <= 0.0) currentSpeed else (0.55 * smoothedSpeed + 0.45 * currentSpeed)
+                            windowStart = now
+                            windowBytes = 0L
 
-                                _state.update {
-                                    it.copy(progress = pct, speedText = speedStr, sizeText = sizeStr)
-                                }
+                            val pct = if (totalBytes > 0L) (downloadedBytes * 100f / totalBytes).coerceIn(0f, 100f) else 0f
+                            val speedStr = UrlUtils.formatSpeed(smoothedSpeed)
+                            val sizeStr = if (totalBytes > 0L) {
+                                "${UrlUtils.formatBytes(downloadedBytes)} / ${UrlUtils.formatBytes(totalBytes)}"
+                            } else {
+                                UrlUtils.formatBytes(downloadedBytes)
+                            }
+                            updateTask(task.id) { it.copy(progress = pct, speedText = speedStr, sizeText = sizeStr) }
 
-                                if (now - lastNotifTime >= 750L) {
-                                    lastNotifTime = now
-                                    notificationManager.notify(
-                                        NOTIF_ID_PROGRESS,
-                                        buildProgressNotification(fileName, pct.toInt(), "$speedStr • $sizeStr", s.cancelBtn)
-                                    )
-                                }
+                            if (now - lastNotifTime >= 900L) {
+                                lastNotifTime = now
+                                refreshForegroundNotification()
                             }
                         }
                     }
                 }
+            }
 
-                val finalPath = if (useCustom) {
-                    moveToCustomFolderIfNeeded(targetFile)
-                } else {
-                    MediaScannerConnection.scanFile(applicationContext, arrayOf(targetFile.absolutePath), null, null)
-                    targetFile.absolutePath
-                }
+            val finalFile = resolveTargetFile(workDir, rawName, task.conflictPolicy)
+            partFile.renameTo(finalFile)
 
-                HistoryStore.addRecord(
-                    DownloadRecord(
-                        title = fileName,
-                        url = url,
-                        modeLabel = modeLabel.ifBlank { s.badgeFile },
-                        itemType = MediaItemType.FILE,
-                        filePath = finalPath
-                    )
+            val finalPath = if (useCustom) {
+                moveToCustomFolderIfNeeded(finalFile)
+            } else {
+                MediaScannerConnection.scanFile(applicationContext, arrayOf(finalFile.absolutePath), null, null)
+                finalFile.absolutePath
+            }
+
+            HistoryStore.addRecord(
+                DownloadRecord(
+                    title = finalFile.name,
+                    url = task.url,
+                    modeLabel = task.modeLabel.ifBlank { s.badgeFile },
+                    itemType = MediaItemType.FILE,
+                    filePath = finalPath
                 )
-
-                _state.value = DownloadProgressState(
-                    isDownloading = false,
+            )
+            updateTask(task.id) {
+                it.copy(
+                    title = finalFile.name,
+                    status = TaskStatus.COMPLETED,
                     progress = 100f,
                     speedText = "—",
-                    sizeText = UrlUtils.formatBytes(downloadedBytes),
-                    activeTitle = fileName,
-                    successMessage = "${s.savedPrefix} ${AppPrefs.saveLocationLabel.value}"
+                    sizeText = UrlUtils.formatBytes(downloadedBytes)
                 )
-                notifyCompleted(fileName, s.notifCompleted)
-            } catch (e: Exception) {
-                val cancelled = isCancelRequested || e is InterruptedException
-                _state.value = DownloadProgressState(
-                    isDownloading = false,
-                    progress = 0f,
-                    activeTitle = title,
-                    errorSummary = if (cancelled) s.errCancelled else s.errDownloadFailed,
-                    errorRaw = if (cancelled) null else e.localizedMessage
-                )
-                if (!cancelled) notifyError(title, s.errDownloadFailed, s.notifFailed)
-            } finally {
-                connection?.disconnect()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
             }
+            notifyCompleted(finalFile.name, s.notifCompleted)
+        } catch (e: Exception) {
+            val isPaused = pausedIds.contains(task.id)
+            val isCancelled = cancelledIds.contains(task.id)
+            if (isCancelled) {
+                // Clean up partial file on cancel
+                val workDir = if (!AppPrefs.customTreeUri.value.isNullOrBlank()) File(cacheDir, "direct_resumable") else AppPrefs.resolvePresetDirectory()
+                workDir.listFiles()?.filter { it.name.startsWith("${task.id}_") && it.name.endsWith(".part") }?.forEach { it.delete() }
+            }
+            updateTask(task.id) {
+                it.copy(
+                    status = when {
+                        isPaused -> TaskStatus.PAUSED
+                        isCancelled -> TaskStatus.CANCELLED
+                        else -> TaskStatus.FAILED
+                    },
+                    speedText = "—",
+                    errorSummary = if (!isPaused && !isCancelled) s.errDownloadFailed else null,
+                    errorRaw = if (!isPaused && !isCancelled) e.localizedMessage else null
+                )
+            }
+            if (!isPaused && !isCancelled) notifyError(task.title, s.errDownloadFailed, s.notifFailed)
+        } finally {
+            activeConnections.remove(task.id)?.disconnect()
+            if (cancelledIds.contains(task.id)) cancelledIds.remove(task.id)
         }
     }
 
-    private fun launchMediaDownload(
-        url: String,
-        title: String,
-        isAudio: Boolean,
-        height: Int?,
-        audioFormat: String,
-        modeLabel: String,
-        cachedInfoPath: String?
-    ) {
+    private fun runMediaDownload(task: DownloadTaskState) {
         val s = stringsFor(AppPrefs.language.value)
-        val processId = UUID.randomUUID().toString()
-        activeProcessId = processId
+        updateTask(task.id) { it.copy(status = TaskStatus.DOWNLOADING, speedText = "—") }
+        refreshForegroundNotification()
 
-        _state.value = DownloadProgressState(
-            isDownloading = true,
-            progress = 0f,
-            speedText = "—",
-            sizeText = "—",
-            activeTitle = title
-        )
+        try {
+            val useCustom = !AppPrefs.customTreeUri.value.isNullOrBlank()
+            val outputDir = if (useCustom) {
+                File(cacheDir, "media_${task.id.take(6)}").apply { mkdirs() }
+            } else {
+                AppPrefs.resolvePresetDirectory()
+            }
+            val beforeFiles = outputDir.listFiles()?.map { it.absolutePath }?.toSet().orEmpty()
+            val useCachedInfo = !task.cachedInfoPath.isNullOrBlank() && File(task.cachedInfoPath).exists()
 
-        serviceScope.launch {
-            try {
-                val useCustom = !AppPrefs.customTreeUri.value.isNullOrBlank()
-                val outputDir = if (useCustom) {
-                    File(cacheDir, "media_tmp").apply { if (!exists()) mkdirs() }
+            val request = if (useCachedInfo) {
+                YoutubeDLRequest(emptyList()).apply { addOption("--load-info-json", task.cachedInfoPath!!) }
+            } else {
+                YoutubeDLRequest(task.url)
+            }
+
+            // Duplicate naming strategy
+            val extTemplate = if (task.isAudio) task.audioFormat else "mp4"
+            val outputTemplate = if (task.conflictPolicy == ConflictPolicy.DUPLICATE) {
+                val safeTitle = sanitizeFileName(task.title).take(70)
+                val targetCheck = File(outputDir, "$safeTitle.$extTemplate")
+                if (targetCheck.exists()) {
+                    var idx = 1
+                    while (File(outputDir, "$safeTitle ($idx).$extTemplate").exists()) idx++
+                    File(outputDir, "$safeTitle ($idx).%(ext)s").absolutePath
                 } else {
-                    AppPrefs.resolvePresetDirectory()
+                    File(outputDir, "%(title).80B.%(ext)s").absolutePath
                 }
-                val beforeFiles = outputDir.listFiles()?.map { it.absolutePath }?.toSet().orEmpty()
+            } else {
+                File(outputDir, "%(title).80B.%(ext)s").absolutePath
+            }
 
-                val useCachedInfo = !cachedInfoPath.isNullOrBlank() && File(cachedInfoPath).exists()
+            request.apply {
+                addOption("--no-playlist")
+                addOption("--no-mtime")
+                addOption("--no-warnings")
+                addOption("--no-check-certificates")
+                addOption("--continue") // Enable native resume of .part files
+                addOption("--retries", "10")
+                addOption("--fragment-retries", "10")
+                addOption("--concurrent-fragments", "4") // Balanced for steady sustained speed without throttling
+                addOption("--http-chunk-size", "10M")
+                addOption("--buffer-size", "32K")
+                if (task.conflictPolicy == ConflictPolicy.OVERWRITE) {
+                    addOption("--force-overwrites")
+                }
+                addOption("-o", outputTemplate)
 
-                val request = if (useCachedInfo) {
-                    YoutubeDLRequest(emptyList()).apply {
-                        addOption("--load-info-json", cachedInfoPath!!)
-                    }
+                if (task.isAudio) {
+                    addOption("-x")
+                    addOption("--audio-format", task.audioFormat)
+                    addOption("--audio-quality", "0")
                 } else {
-                    YoutubeDLRequest(url)
-                }
-
-                request.apply {
-                    addOption("--no-playlist")
-                    addOption("--no-mtime")
-                    addOption("--no-warnings")
-                    addOption("--no-check-certificates")
-                    addOption("--concurrent-fragments", "8")
-                    addOption("--buffer-size", "16K")
-                    addOption("-o", File(outputDir, "%(title).80B.%(ext)s").absolutePath)
-
-                    if (isAudio) {
-                        addOption("-x")
-                        addOption("--audio-format", audioFormat)
-                        addOption("--audio-quality", "0")
+                    if (task.height != null) {
+                        addOption("-f", "bestvideo[height<=${task.height}]+bestaudio/best[height<=${task.height}]/best")
                     } else {
-                        if (height != null) {
-                            addOption("-f", "bestvideo[height<=${height}]+bestaudio/best[height<=${height}]/best")
-                        } else {
-                            addOption("-f", "bestvideo+bestaudio/best")
-                        }
-                        addOption("--merge-output-format", "mp4")
+                        addOption("-f", "bestvideo+bestaudio/best")
+                    }
+                    addOption("--merge-output-format", "mp4")
+                }
+            }
+
+            val sizeRegex = Regex("""of\s+~?([\d.]+\s*[KMG]i?B)""", RegexOption.IGNORE_CASE)
+            val speedRegex = Regex("""at\s+([\d.]+)\s*([KMG]i?B)/s""", RegexOption.IGNORE_CASE)
+            var smoothedBytesPerSec = 0.0
+            var lastTotalText = ""
+            var lastNotifTime = 0L
+
+            YoutubeDL.getInstance().execute(request, task.id) { progress, _, line ->
+                val clamped = progress.coerceIn(0f, 100f)
+
+                sizeRegex.find(line)?.groupValues?.getOrNull(1)?.let { total ->
+                    lastTotalText = total.replace("iB", "B")
+                }
+                speedRegex.find(line)?.let { match ->
+                    val num = match.groupValues[1].toDoubleOrNull() ?: 0.0
+                    val unit = match.groupValues[2].uppercase(Locale.ROOT)
+                    val bytesPerSec = when {
+                        unit.startsWith("G") -> num * 1024 * 1024 * 1024
+                        unit.startsWith("M") -> num * 1024 * 1024
+                        unit.startsWith("K") -> num * 1024
+                        else -> num
+                    }
+                    if (bytesPerSec > 0.0) {
+                        smoothedBytesPerSec = if (smoothedBytesPerSec <= 0.0) bytesPerSec else (0.6 * smoothedBytesPerSec + 0.4 * bytesPerSec)
                     }
                 }
 
-                val sizeRegex = Regex("""of\s+~?([\d.]+\s*[KMG]i?B)""", RegexOption.IGNORE_CASE)
-                val speedRegex = Regex("""at\s+([\d.]+)\s*([KMG]i?B)/s""", RegexOption.IGNORE_CASE)
-                var smoothedBytesPerSec = 0.0
-                var lastTotalText = ""
-                var lastNotifTime = 0L
+                val speedStr = if (smoothedBytesPerSec > 0.0) UrlUtils.formatSpeed(smoothedBytesPerSec) else task.speedText
+                val sizeStr = if (lastTotalText.isNotBlank()) {
+                    val totalBytes = parseSizeToBytes(lastTotalText)
+                    if (totalBytes > 0) {
+                        "${UrlUtils.formatBytes((totalBytes * (clamped / 100.0)).toLong())} / $lastTotalText"
+                    } else lastTotalText
+                } else "—"
 
-                YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
-                    val clamped = progress.coerceIn(0f, 100f)
+                updateTask(task.id) { it.copy(progress = clamped, speedText = speedStr, sizeText = sizeStr) }
 
-                    sizeRegex.find(line)?.groupValues?.getOrNull(1)?.let { total ->
-                        lastTotalText = total.replace("iB", "B")
-                    }
-
-                    speedRegex.find(line)?.let { match ->
-                        val num = match.groupValues[1].toDoubleOrNull() ?: 0.0
-                        val unit = match.groupValues[2].uppercase(Locale.ROOT)
-                        val bytesPerSec = when {
-                            unit.startsWith("G") -> num * 1024 * 1024 * 1024
-                            unit.startsWith("M") -> num * 1024 * 1024
-                            unit.startsWith("K") -> num * 1024
-                            else -> num
-                        }
-                        if (bytesPerSec > 0.0) {
-                            smoothedBytesPerSec = if (smoothedBytesPerSec <= 0.0) {
-                                bytesPerSec
-                            } else {
-                                0.72 * smoothedBytesPerSec + 0.28 * bytesPerSec
-                            }
-                        }
-                    }
-
-                    val speedStr = UrlUtils.formatSpeed(smoothedBytesPerSec)
-                    val sizeStr = if (lastTotalText.isNotBlank()) {
-                        val totalBytes = parseSizeToBytes(lastTotalText)
-                        if (totalBytes > 0) {
-                            val dlBytes = (totalBytes * (clamped / 100.0)).toLong()
-                            "${UrlUtils.formatBytes(dlBytes)} / $lastTotalText"
-                        } else {
-                            lastTotalText
-                        }
-                    } else {
-                        "—"
-                    }
-
-                    _state.update {
-                        it.copy(
-                            progress = clamped,
-                            speedText = speedStr,
-                            sizeText = sizeStr
-                        )
-                    }
-
-                    val now = System.currentTimeMillis()
-                    if (now - lastNotifTime > 750L || clamped >= 100f) {
-                        lastNotifTime = now
-                        notificationManager.notify(
-                            NOTIF_ID_PROGRESS,
-                            buildProgressNotification(title, clamped.toInt(), "$speedStr • $sizeStr", s.cancelBtn)
-                        )
-                    }
+                val now = System.currentTimeMillis()
+                if (now - lastNotifTime > 900L || clamped >= 100f) {
+                    lastNotifTime = now
+                    refreshForegroundNotification()
                 }
+            }
 
-                val newFile = outputDir.listFiles()
-                    ?.filter { it.isFile && it.absolutePath !in beforeFiles }
-                    ?.maxByOrNull { it.lastModified() }
-                    ?: outputDir.listFiles()?.filter { it.isFile }?.maxByOrNull { it.lastModified() }
+            val newFile = outputDir.listFiles()
+                ?.filter { it.isFile && !it.name.endsWith(".part") && it.absolutePath !in beforeFiles }
+                ?.maxByOrNull { it.lastModified() }
+                ?: outputDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }?.maxByOrNull { it.lastModified() }
 
-                val finalPath = if (newFile != null) {
-                    if (useCustom) {
-                        moveToCustomFolderIfNeeded(newFile)
-                    } else {
-                        MediaScannerConnection.scanFile(applicationContext, arrayOf(newFile.absolutePath), null, null)
-                        newFile.absolutePath
-                    }
-                } else {
-                    outputDir.absolutePath
+            val finalPath = if (newFile != null) {
+                if (useCustom) moveToCustomFolderIfNeeded(newFile) else {
+                    MediaScannerConnection.scanFile(applicationContext, arrayOf(newFile.absolutePath), null, null)
+                    newFile.absolutePath
                 }
+            } else outputDir.absolutePath
 
-                val displayTitle = if (title != "Media") title else (newFile?.nameWithoutExtension ?: title)
+            val displayTitle = if (task.title != "Media") task.title else (newFile?.nameWithoutExtension ?: task.title)
 
-                HistoryStore.addRecord(
-                    DownloadRecord(
-                        title = displayTitle,
-                        url = url,
-                        modeLabel = modeLabel,
-                        itemType = if (isAudio) MediaItemType.AUDIO else MediaItemType.VIDEO,
-                        filePath = finalPath
-                    )
+            HistoryStore.addRecord(
+                DownloadRecord(
+                    title = displayTitle,
+                    url = task.url,
+                    modeLabel = task.modeLabel,
+                    itemType = if (task.isAudio) MediaItemType.AUDIO else MediaItemType.VIDEO,
+                    filePath = finalPath
                 )
-
-                _state.value = DownloadProgressState(
-                    isDownloading = false,
+            )
+            updateTask(task.id) {
+                it.copy(
+                    title = displayTitle,
+                    status = TaskStatus.COMPLETED,
                     progress = 100f,
                     speedText = "—",
-                    sizeText = lastTotalText.ifBlank { "100%" },
-                    activeTitle = displayTitle,
-                    successMessage = "${s.savedPrefix} ${AppPrefs.saveLocationLabel.value}"
+                    sizeText = lastTotalText.ifBlank { "100%" }
                 )
-                notifyCompleted(displayTitle, s.notifCompleted)
-            } catch (e: Exception) {
-                val raw = e.localizedMessage ?: "Download failed"
-                val isCancelled = isCancelRequested ||
-                    raw.contains("cancel", ignoreCase = true) ||
-                    raw.contains("destroyed", ignoreCase = true)
-                val summary = when {
-                    isCancelled -> s.errCancelled
-                    raw.contains("login required", true) || raw.contains("rate-limit", true) -> s.errLoginRequired
-                    raw.contains("older than 90 days", true) -> s.errOutdatedEngine
-                    else -> s.errDownloadFailed
-                }
-                _state.value = DownloadProgressState(
-                    isDownloading = false,
-                    progress = 0f,
-                    activeTitle = title,
-                    errorSummary = summary,
-                    errorRaw = if (isCancelled) null else raw
-                )
-                if (!isCancelled) notifyError(title, summary, s.notifFailed)
-            } finally {
-                activeProcessId = null
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
             }
+            notifyCompleted(displayTitle, s.notifCompleted)
+        } catch (e: Exception) {
+            val raw = e.localizedMessage ?: "Download failed"
+            val isPaused = pausedIds.contains(task.id)
+            val isCancelled = cancelledIds.contains(task.id)
+            val summary = when {
+                isPaused -> null
+                isCancelled -> s.errCancelled
+                raw.contains("login required", true) || raw.contains("rate-limit", true) -> s.errLoginRequired
+                raw.contains("older than 90 days", true) -> s.errOutdatedEngine
+                else -> s.errDownloadFailed
+            }
+            updateTask(task.id) {
+                it.copy(
+                    status = when {
+                        isPaused -> TaskStatus.PAUSED
+                        isCancelled -> TaskStatus.CANCELLED
+                        else -> TaskStatus.FAILED
+                    },
+                    speedText = "—",
+                    errorSummary = summary,
+                    errorRaw = if (isPaused || isCancelled) null else raw
+                )
+            }
+            if (!isPaused && !isCancelled) notifyError(task.title, summary ?: s.errDownloadFailed, s.notifFailed)
+        } finally {
+            if (cancelledIds.contains(task.id)) cancelledIds.remove(task.id)
         }
     }
 
@@ -471,9 +612,7 @@ class DownloadService : Service() {
                 else -> 1.0
             }
             (num * mult).toLong()
-        } catch (_: Exception) {
-            0L
-        }
+        } catch (_: Exception) { 0L }
     }
 
     private fun createNotificationChannels() {
@@ -486,32 +625,6 @@ class DownloadService : Service() {
                 NotificationChannel(CHANNEL_DONE, s.notifDoneChannel, NotificationManager.IMPORTANCE_DEFAULT)
             )
         }
-    }
-
-    private fun buildProgressNotification(
-        title: String,
-        progress: Int,
-        detail: String,
-        cancelLabel: String
-    ): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val cancelIntent = PendingIntent.getService(
-            this, 1, Intent(this, DownloadService::class.java).apply { action = ACTION_CANCEL },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return NotificationCompat.Builder(this, CHANNEL_PROGRESS)
-            .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle(title)
-            .setContentText("$progress% • $detail")
-            .setProgress(100, progress, progress == 0)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(openIntent)
-            .addAction(0, cancelLabel, cancelIntent)
-            .build()
     }
 
     private fun notifyCompleted(title: String, header: String) {
@@ -548,7 +661,11 @@ class DownloadService : Service() {
 
     companion object {
         const val ACTION_START = "com.taptech.mediasaver.START_DOWNLOAD"
+        const val ACTION_PAUSE = "com.taptech.mediasaver.PAUSE_DOWNLOAD"
+        const val ACTION_RESUME = "com.taptech.mediasaver.RESUME_DOWNLOAD"
         const val ACTION_CANCEL = "com.taptech.mediasaver.CANCEL_DOWNLOAD"
+
+        const val EXTRA_TASK_ID = "extra_task_id"
         const val EXTRA_URL = "extra_url"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_IS_DIRECT_FILE = "extra_is_direct_file"
@@ -557,17 +674,23 @@ class DownloadService : Service() {
         const val EXTRA_AUDIO_FORMAT = "extra_audio_format"
         const val EXTRA_MODE_LABEL = "extra_mode_label"
         const val EXTRA_INFO_JSON_PATH = "extra_info_json_path"
+        const val EXTRA_CONFLICT_POLICY = "extra_conflict_policy"
 
+        private const val MAX_CONCURRENT = 2
         private const val CHANNEL_PROGRESS = "mediasaver_progress"
         private const val CHANNEL_DONE = "mediasaver_done"
         private const val NOTIF_ID_PROGRESS = 1001
         private const val NOTIF_ID_RESULT = 2000
 
-        private val _state = MutableStateFlow(DownloadProgressState())
-        val state: StateFlow<DownloadProgressState> = _state.asStateFlow()
+        private val _tasks = MutableStateFlow<List<DownloadTaskState>>(emptyList())
+        val tasks: StateFlow<List<DownloadTaskState>> = _tasks.asStateFlow()
 
-        fun clearMessages() {
-            _state.update { it.copy(errorSummary = null, errorRaw = null, successMessage = null) }
+        fun dismissTask(taskId: String) {
+            _tasks.update { list -> list.filterNot { it.id == taskId } }
+        }
+
+        fun sanitizeFileName(raw: String): String {
+            return raw.replace(Regex("""[\\/:*?"<>|]"""), "_").trim()
         }
     }
 }

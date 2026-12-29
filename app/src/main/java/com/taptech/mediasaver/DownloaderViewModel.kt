@@ -42,21 +42,20 @@ data class DownloaderUiState(
     val directFileTypeBadge: String = "",
     val directFileSizeText: String? = null,
     val isFetchingInfo: Boolean = false,
-    val isUpdatingEngine: Boolean = false,
     val errorSummary: String? = null,
     val errorRaw: String? = null,
-    val successMessage: String? = null,
     val mediaInfo: MediaInfoState? = null,
     val mode: DownloadMode = DownloadMode.VIDEO,
     val selectedHeight: Int? = null,
-    val selectedAudioFormat: String = "mp3"
+    val selectedAudioFormat: String = "mp3",
+    val pendingConflictFileName: String? = null
 )
 
 class DownloaderViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(DownloaderUiState())
     val uiState: StateFlow<DownloaderUiState> = _uiState.asStateFlow()
 
-    val downloadState: StateFlow<DownloadProgressState> = DownloadService.state
+    val tasks: StateFlow<List<DownloadTaskState>> = DownloadService.tasks
     val history: StateFlow<List<DownloadRecord>> = HistoryStore.history
 
     private var lastFetchedUrl: String = ""
@@ -67,7 +66,6 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         val urlChanged = cleaned != _uiState.value.url.trim()
         val isDirect = (cleaned.startsWith("http://") || cleaned.startsWith("https://")) &&
             UrlUtils.isDirectFileUrl(cleaned)
-
         val guessedName = if (isDirect) UrlUtils.guessFileNameFromUrl(cleaned) else ""
         val guessedBadge = if (isDirect) UrlUtils.extractExtension(guessedName) else ""
 
@@ -80,18 +78,16 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                 directFileSizeText = null,
                 errorSummary = null,
                 errorRaw = null,
-                successMessage = null,
+                isFetchingInfo = if (urlChanged) false else it.isFetchingInfo,
                 mediaInfo = if (urlChanged) null else it.mediaInfo
             )
         }
-        DownloadService.clearMessages()
 
         autoFetchJob?.cancel()
         if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
             if (isDirect) {
-                // Probe real filename, extension badge, and file size via HEAD
                 autoFetchJob = viewModelScope.launch {
-                    if (!fetchImmediately) delay(400)
+                    if (!fetchImmediately) delay(350)
                     val meta = withContext(Dispatchers.IO) { UrlUtils.probeDirectFile(cleaned) }
                     if (meta != null) {
                         _uiState.update {
@@ -104,10 +100,9 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                         }
                     }
                 }
-            } else if (cleaned != lastFetchedUrl) {
+            } else if (cleaned != lastFetchedUrl || urlChanged) {
                 autoFetchJob = viewModelScope.launch {
-                    if (!fetchImmediately) delay(550)
-                    // If unknown host, quickly check via HEAD if it's actually a direct file
+                    if (!fetchImmediately) delay(500)
                     if (!UrlUtils.isKnownMediaHost(cleaned)) {
                         val meta = withContext(Dispatchers.IO) { UrlUtils.probeDirectFile(cleaned) }
                         if (meta != null) {
@@ -123,7 +118,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                         }
                     }
                     var attempts = 0
-                    while (!MediaSaverApp.engineReady.value && attempts < 25) {
+                    while (!MediaSaverApp.engineReady.value && attempts < 20) {
                         delay(400)
                         attempts++
                     }
@@ -136,9 +131,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setMode(mode: DownloadMode) {
-        _uiState.update {
-            it.copy(mode = mode, errorSummary = null, errorRaw = null, successMessage = null)
-        }
+        _uiState.update { it.copy(mode = mode, errorSummary = null, errorRaw = null) }
     }
 
     fun selectHeight(height: Int?) {
@@ -158,11 +151,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     fun fetchMediaInfo(isAuto: Boolean = false) {
         val s = stringsFor(AppPrefs.language.value)
         val rawUrl = _uiState.value.url.trim()
-        if (rawUrl.isBlank()) {
-            if (!isAuto) _uiState.update { it.copy(errorSummary = s.errEmptyUrl, errorRaw = null) }
-            return
-        }
-        if (UrlUtils.isDirectFileUrl(rawUrl)) return
+        if (rawUrl.isBlank() || UrlUtils.isDirectFileUrl(rawUrl)) return
         if (!MediaSaverApp.engineReady.value) {
             if (!isAuto) _uiState.update { it.copy(errorSummary = s.errEngineNotReady, errorRaw = null) }
             return
@@ -170,28 +159,26 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
 
         lastFetchedUrl = rawUrl
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(isFetchingInfo = true, errorSummary = null, errorRaw = null, successMessage = null)
-            }
-
+            _uiState.update { it.copy(isFetchingInfo = true, errorSummary = null, errorRaw = null) }
             try {
                 val (info, jsonPath) = withContext(Dispatchers.IO) {
-                    val request = YoutubeDLRequest(rawUrl)
-                    request.addOption("--no-playlist")
-                    request.addOption("--no-warnings")
-                    request.addOption("--no-check-certificates")
+                    val request = YoutubeDLRequest(rawUrl).apply {
+                        addOption("--no-playlist")
+                        addOption("--no-warnings")
+                        addOption("--no-check-certificates")
+                    }
                     val fetched = YoutubeDL.getInstance().getInfo(request)
 
-                    // Cache single-json to make Download click start instantaneously
                     var savedJsonPath: String? = null
                     try {
-                        val jsonReq = YoutubeDLRequest(rawUrl)
-                        jsonReq.addOption("--no-playlist")
-                        jsonReq.addOption("--no-warnings")
-                        jsonReq.addOption("--dump-single-json")
+                        val jsonReq = YoutubeDLRequest(rawUrl).apply {
+                            addOption("--no-playlist")
+                            addOption("--no-warnings")
+                            addOption("--dump-single-json")
+                        }
                         val response = YoutubeDL.getInstance().execute(jsonReq)
                         if (response.out.isNotBlank()) {
-                            val cacheFile = File(getApplication<Application>().cacheDir, "last_info.json")
+                            val cacheFile = File(getApplication<Application>().cacheDir, "info_${rawUrl.hashCode()}.json")
                             cacheFile.writeText(response.out)
                             savedJsonPath = cacheFile.absolutePath
                         }
@@ -255,105 +242,144 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                     raw.contains("older than 90 days", true) -> s.errOutdatedEngine
                     else -> s.errFetchFailed
                 }
-                _uiState.update {
-                    it.copy(isFetchingInfo = false, errorSummary = summary, errorRaw = raw)
-                }
+                _uiState.update { it.copy(isFetchingInfo = false, errorSummary = summary, errorRaw = raw) }
             }
         }
     }
 
-    fun startBackgroundDownload() {
-        val s = stringsFor(AppPrefs.language.value)
+    /**
+     * Checks if a file with the same name already exists in the default save folder.
+     * If it exists, shows a Replace / Save Duplicate / Cancel dialog.
+     */
+    fun onDownloadClicked() {
         val state = _uiState.value
+        val s = stringsFor(AppPrefs.language.value)
         val rawUrl = state.url.trim()
         if (rawUrl.isBlank()) {
             _uiState.update { it.copy(errorSummary = s.errEmptyUrl, errorRaw = null) }
             return
         }
 
-        if (state.isDirectFile) {
-            val intent = Intent(getApplication(), DownloadService::class.java).apply {
+        val checkExistingName: String? = if (AppPrefs.customTreeUri.value.isNullOrBlank()) {
+            val dir = AppPrefs.resolvePresetDirectory()
+            if (state.isDirectFile) {
+                val fn = state.directFileName.ifBlank { UrlUtils.guessFileNameFromUrl(rawUrl) }
+                if (File(dir, fn).exists()) fn else null
+            } else {
+                val infoTitle = state.mediaInfo?.title
+                if (!infoTitle.isNullOrBlank()) {
+                    val safe = DownloadService.sanitizeFileName(infoTitle).take(70)
+                    val ext = if (state.mode == DownloadMode.AUDIO) state.selectedAudioFormat else "mp4"
+                    val match = dir.listFiles()?.firstOrNull {
+                        it.isFile && (it.name.equals("$safe.$ext", true) || it.nameWithoutExtension.startsWith(safe.take(40), true))
+                    }
+                    match?.name
+                } else null
+            }
+        } else null
+
+        if (checkExistingName != null) {
+            _uiState.update { it.copy(pendingConflictFileName = checkExistingName) }
+        } else {
+            startDownloadWithPolicy(ConflictPolicy.DUPLICATE)
+        }
+    }
+
+    fun dismissConflictDialog() {
+        _uiState.update { it.copy(pendingConflictFileName = null) }
+    }
+
+    fun resolveConflictAndDownload(policy: ConflictPolicy) {
+        _uiState.update { it.copy(pendingConflictFileName = null) }
+        startDownloadWithPolicy(policy)
+    }
+
+    private fun startDownloadWithPolicy(policy: ConflictPolicy) {
+        val s = stringsFor(AppPrefs.language.value)
+        val state = _uiState.value
+        val rawUrl = state.url.trim()
+        if (rawUrl.isBlank()) return
+
+        val intent = if (state.isDirectFile) {
+            Intent(getApplication(), DownloadService::class.java).apply {
                 action = DownloadService.ACTION_START
                 putExtra(DownloadService.EXTRA_URL, rawUrl)
                 putExtra(DownloadService.EXTRA_TITLE, state.directFileName.ifBlank { UrlUtils.guessFileNameFromUrl(rawUrl) })
                 putExtra(DownloadService.EXTRA_IS_DIRECT_FILE, true)
                 putExtra(DownloadService.EXTRA_MODE_LABEL, state.directFileTypeBadge.ifBlank { s.badgeFile })
+                putExtra(DownloadService.EXTRA_CONFLICT_POLICY, policy.name)
             }
-            ContextCompat.startForegroundService(getApplication(), intent)
-            return
-        }
-
-        if (!MediaSaverApp.engineReady.value) {
-            _uiState.update { it.copy(errorSummary = s.errEngineNotReady, errorRaw = null) }
-            return
-        }
-
-        val isAudio = state.mode == DownloadMode.AUDIO
-        val qualityLabel = if (state.selectedHeight != null) "${state.selectedHeight}p" else s.bestQuality
-        val modeLabel = if (isAudio) {
-            "${s.badgeAudio} ${state.selectedAudioFormat.uppercase()}"
         } else {
-            "${s.badgeVideo} $qualityLabel"
+            val isAudio = state.mode == DownloadMode.AUDIO
+            val qualityLabel = if (state.selectedHeight != null) "${state.selectedHeight}p" else s.bestQuality
+            val modeLabel = if (isAudio) {
+                "${s.badgeAudio} ${state.selectedAudioFormat.uppercase()}"
+            } else {
+                "${s.badgeVideo} $qualityLabel"
+            }
+            Intent(getApplication(), DownloadService::class.java).apply {
+                action = DownloadService.ACTION_START
+                putExtra(DownloadService.EXTRA_URL, rawUrl)
+                putExtra(DownloadService.EXTRA_TITLE, state.mediaInfo?.title ?: "Media")
+                putExtra(DownloadService.EXTRA_IS_DIRECT_FILE, false)
+                putExtra(DownloadService.EXTRA_IS_AUDIO, isAudio)
+                putExtra(DownloadService.EXTRA_HEIGHT, state.selectedHeight ?: -1)
+                putExtra(DownloadService.EXTRA_AUDIO_FORMAT, state.selectedAudioFormat)
+                putExtra(DownloadService.EXTRA_MODE_LABEL, modeLabel)
+                putExtra(DownloadService.EXTRA_INFO_JSON_PATH, state.mediaInfo?.cachedInfoJsonPath)
+                putExtra(DownloadService.EXTRA_CONFLICT_POLICY, policy.name)
+            }
         }
 
-        val intent = Intent(getApplication(), DownloadService::class.java).apply {
-            action = DownloadService.ACTION_START
-            putExtra(DownloadService.EXTRA_URL, rawUrl)
-            putExtra(DownloadService.EXTRA_TITLE, state.mediaInfo?.title ?: "Media")
-            putExtra(DownloadService.EXTRA_IS_DIRECT_FILE, false)
-            putExtra(DownloadService.EXTRA_IS_AUDIO, isAudio)
-            putExtra(DownloadService.EXTRA_HEIGHT, state.selectedHeight ?: -1)
-            putExtra(DownloadService.EXTRA_AUDIO_FORMAT, state.selectedAudioFormat)
-            putExtra(DownloadService.EXTRA_MODE_LABEL, modeLabel)
-            putExtra(DownloadService.EXTRA_INFO_JSON_PATH, state.mediaInfo?.cachedInfoJsonPath)
+        // Always allow adding another download cleanly whether service is idle or already running
+        val hasRunning = tasks.value.any { it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.QUEUED }
+        if (hasRunning) {
+            getApplication<Application>().startService(intent)
+        } else {
+            ContextCompat.startForegroundService(getApplication(), intent)
         }
-        ContextCompat.startForegroundService(getApplication(), intent)
+
+        // Clear URL bar after queuing so the user can immediately paste the next link
+        _uiState.update {
+            it.copy(
+                url = "",
+                isDirectFile = false,
+                directFileName = "",
+                directFileTypeBadge = "",
+                directFileSizeText = null,
+                mediaInfo = null,
+                errorSummary = null,
+                errorRaw = null
+            )
+        }
+        lastFetchedUrl = ""
     }
 
-    fun cancelDownload() {
+    fun pauseTask(taskId: String) {
         val intent = Intent(getApplication(), DownloadService::class.java).apply {
-            action = DownloadService.ACTION_CANCEL
+            action = DownloadService.ACTION_PAUSE
+            putExtra(DownloadService.EXTRA_TASK_ID, taskId)
         }
         getApplication<Application>().startService(intent)
     }
 
-    fun removeHistoryItem(id: String) = HistoryStore.removeRecord(id)
-
-    fun clearHistory() = HistoryStore.clearAll()
-
-    fun updateEngineNow() {
-        val s = stringsFor(AppPrefs.language.value)
-        if (!MediaSaverApp.engineReady.value) {
-            _uiState.update { it.copy(errorSummary = s.errEngineNotReady, errorRaw = null) }
-            return
+    fun resumeTask(taskId: String) {
+        val intent = Intent(getApplication(), DownloadService::class.java).apply {
+            action = DownloadService.ACTION_RESUME
+            putExtra(DownloadService.EXTRA_TASK_ID, taskId)
         }
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(isUpdatingEngine = true, errorSummary = null, errorRaw = null, successMessage = null)
-            }
-            try {
-                val status = withContext(Dispatchers.IO) {
-                    YoutubeDL.getInstance().updateYoutubeDL(
-                        getApplication(),
-                        YoutubeDL.UpdateChannel.NIGHTLY
-                    )
-                }
-                AppPrefs.setLastUpdateMs(System.currentTimeMillis())
-                _uiState.update {
-                    it.copy(
-                        isUpdatingEngine = false,
-                        successMessage = "${s.updateDonePrefix} ${status?.name ?: "OK"}"
-                    )
-                }
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isUpdatingEngine = false,
-                        errorSummary = s.updateFailed,
-                        errorRaw = e.localizedMessage
-                    )
-                }
-            }
-        }
+        ContextCompat.startForegroundService(getApplication(), intent)
     }
+
+    fun cancelTask(taskId: String) {
+        val intent = Intent(getApplication(), DownloadService::class.java).apply {
+            action = DownloadService.ACTION_CANCEL
+            putExtra(DownloadService.EXTRA_TASK_ID, taskId)
+        }
+        getApplication<Application>().startService(intent)
+    }
+
+    fun dismissTask(taskId: String) = DownloadService.dismissTask(taskId)
+    fun removeHistoryItem(id: String) = HistoryStore.removeRecord(id)
+    fun clearHistory() = HistoryStore.clearAll()
 }

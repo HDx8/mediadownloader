@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "MediaSaver"
+rootProject.name = "Thunder"
 include(":app")

@@ -26,21 +26,18 @@ class MediaSaverApp : Application() {
                 _engineReady.value = true
                 _initError.value = null
 
-                val shouldAutoUpdate = AppPrefs.autoUpdateEnabled.value
-                val elapsedMs = System.currentTimeMillis() - AppPrefs.getLastUpdateMs()
-                if (shouldAutoUpdate && elapsedMs > UPDATE_INTERVAL_MS) {
-                    _isAutoUpdating.value = true
-                    try {
-                        YoutubeDL.getInstance().updateYoutubeDL(
-                            this@MediaSaverApp,
-                            YoutubeDL.UpdateChannel.NIGHTLY
-                        )
-                        AppPrefs.setLastUpdateMs(System.currentTimeMillis())
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Silent auto-update skipped/failed", e)
-                    } finally {
-                        _isAutoUpdating.value = false
-                    }
+                // Permanently enabled silent update on every app launch
+                _isAutoUpdating.value = true
+                try {
+                    YoutubeDL.getInstance().updateYoutubeDL(
+                        this@MediaSaverApp,
+                        YoutubeDL.UpdateChannel.NIGHTLY
+                    )
+                    AppPrefs.setLastUpdateMs(System.currentTimeMillis())
+                } catch (e: Exception) {
+                    Log.w(TAG, "Background engine update skipped/failed", e)
+                } finally {
+                    _isAutoUpdating.value = false
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to initialize yt-dlp/ffmpeg", e)
@@ -51,7 +48,6 @@ class MediaSaverApp : Application() {
 
     companion object {
         private const val TAG = "MediaSaverApp"
-        private const val UPDATE_INTERVAL_MS = 24L * 60L * 60L * 1000L
 
         private val _engineReady = MutableStateFlow(false)
         val engineReady = _engineReady.asStateFlow()
