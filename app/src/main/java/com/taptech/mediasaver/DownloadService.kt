@@ -89,7 +89,8 @@ class DownloadService : Service() {
                 this,
                 NOTIF_ID_PROGRESS,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_DATA_SYNC
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+
             )
         } else {
             startForeground(NOTIF_ID_PROGRESS, notification)
