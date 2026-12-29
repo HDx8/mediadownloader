@@ -616,12 +616,14 @@ fun DownloaderTab(viewModel: DownloaderViewModel, lang: AppLanguage, s: AppStrin
             }
         }
 
-        // Clean Error Card
-        if (state.errorSummary != null) {
+ // Clean Error Card
+        val errSummary = state.errorSummary
+        if (errSummary != null) {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(state.errorSummary, color = MaterialTheme.colorScheme.onErrorContainer, fontSize = 13.sp)
-                    if (!state.errorRaw.isNullOrBlank()) {
+                    Text(errSummary, color = MaterialTheme.colorScheme.onErrorContainer, fontSize = 13.sp)
+                    val errRaw = state.errorRaw
+                    if (!errRaw.isNullOrBlank()) {
                         Text(
                             text = if (showRawError) s.hideDetails else s.showDetails,
                             color = MaterialTheme.colorScheme.onErrorContainer,
@@ -630,13 +632,12 @@ fun DownloaderTab(viewModel: DownloaderViewModel, lang: AppLanguage, s: AppStrin
                             modifier = Modifier.clickable { showRawError = !showRawError }
                         )
                         AnimatedVisibility(visible = showRawError) {
-                            Text(state.errorRaw, color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f), fontSize = 11.sp)
+                            Text(errRaw, color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f), fontSize = 11.sp)
                         }
                     }
                 }
             }
-        }
-    }
+      }
 }
 
 @Composable
