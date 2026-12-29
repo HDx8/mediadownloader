@@ -638,8 +638,6 @@ fun DownloaderTab(viewModel: DownloaderViewModel, lang: AppLanguage, s: AppStrin
                 }
             }
       }
-}
-
 @Composable
 fun HistoryTab(
     history: List<DownloadRecord>,
