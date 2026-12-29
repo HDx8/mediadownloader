@@ -16,6 +16,7 @@ class MediaSaverApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        HistoryStore.init(this)
         appScope.launch {
             try {
                 YoutubeDL.getInstance().init(this@MediaSaverApp)

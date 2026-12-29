@@ -1,27 +1,27 @@
 package com.taptech.mediasaver
 
 import android.app.Application
-import android.media.MediaScannerConnection
-import android.os.Environment
+import android.content.Intent
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.util.UUID
 
 enum class DownloadMode { VIDEO, AUDIO }
 
 data class QualityOption(
     val label: String,
-    val height: Int? // null = best available
+    val height: Int?
 )
 
 data class MediaInfoState(
@@ -34,10 +34,7 @@ data class MediaInfoState(
 data class DownloaderUiState(
     val url: String = "",
     val isFetchingInfo: Boolean = false,
-    val isDownloading: Boolean = false,
     val isUpdatingEngine: Boolean = false,
-    val progress: Float = 0f,
-    val statusMessage: String = "جاهز لاستقبال رابط الفيديو",
     val errorMessage: String? = null,
     val successMessage: String? = null,
     val mediaInfo: MediaInfoState? = null,
@@ -50,15 +47,43 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     private val _uiState = MutableStateFlow(DownloaderUiState())
     val uiState: StateFlow<DownloaderUiState> = _uiState.asStateFlow()
 
-    private var currentProcessId: String? = null
+    val downloadState: StateFlow<DownloadProgressState> = DownloadService.state
+    val history: StateFlow<List<DownloadRecord>> = HistoryStore.history
 
-    fun updateUrl(newUrl: String) {
+    private var lastFetchedUrl: String = ""
+    private var autoFetchJob: Job? = null
+
+    fun updateUrl(newUrl: String, fetchImmediately: Boolean = false) {
+        val cleaned = newUrl.trim()
+        val urlChanged = cleaned != _uiState.value.url.trim()
         _uiState.update {
             it.copy(
                 url = newUrl,
                 errorMessage = null,
-                successMessage = null
+                successMessage = null,
+                mediaInfo = if (urlChanged) null else it.mediaInfo
             )
+        }
+        DownloadService.clearMessages()
+
+        autoFetchJob?.cancel()
+        if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
+            if (cleaned != lastFetchedUrl) {
+                autoFetchJob = viewModelScope.launch {
+                    if (!fetchImmediately) {
+                        delay(700)
+                    }
+                    // انتظر لحظة إضافية إن كان المحرك ما يزال يتهيأ
+                    var attempts = 0
+                    while (!MediaSaverApp.engineReady.value && attempts < 20) {
+                        delay(500)
+                        attempts++
+                    }
+                    if (MediaSaverApp.engineReady.value) {
+                        fetchMediaInfo(isAuto = true)
+                    }
+                }
+            }
         }
     }
 
@@ -74,24 +99,24 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(selectedAudioFormat = format) }
     }
 
-    fun fetchMediaInfo() {
+    fun fetchMediaInfo(isAuto: Boolean = false) {
         val rawUrl = _uiState.value.url.trim()
         if (rawUrl.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "الرجاء لصق رابط صالح أولاً") }
+            if (!isAuto) _uiState.update { it.copy(errorMessage = "الرجاء لصق رابط صالح أولاً") }
             return
         }
         if (!MediaSaverApp.engineReady.value) {
-            _uiState.update { it.copy(errorMessage = "جاري تهيئة محرك التحميل، انتظر لحظات وأعد المحاولة") }
+            if (!isAuto) _uiState.update { it.copy(errorMessage = "جاري تهيئة محرك التحميل، انتظر لحظات وأعد المحاولة") }
             return
         }
 
+        lastFetchedUrl = rawUrl
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isFetchingInfo = true,
                     errorMessage = null,
-                    successMessage = null,
-                    statusMessage = "جاري قراءة معلومات المقطع والدقات المتاحة..."
+                    successMessage = null
                 )
             }
 
@@ -129,23 +154,22 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                             durationSeconds = info.duration,
                             qualities = qualityOptions
                         ),
-                        selectedQuality = qualityOptions.first(),
-                        statusMessage = "تم جلب المعلومات! اختر الجودة ثم اضغط تحميل"
+                        selectedQuality = qualityOptions.first()
                     )
                 }
             } catch (e: Exception) {
+                lastFetchedUrl = ""
                 _uiState.update {
                     it.copy(
                         isFetchingInfo = false,
-                        errorMessage = "تعذّر جلب معلومات الرابط: ${e.localizedMessage ?: "تحقق من الرابط أو حدّث المحرك"}",
-                        statusMessage = "حدث خطأ أثناء الفحص"
+                        errorMessage = "تعذّر جلب الدقات تلقائياً: ${e.localizedMessage ?: "تحقق من الرابط أو حدّث المحرك"}"
                     )
                 }
             }
         }
     }
 
-    fun startDownload() {
+    fun startBackgroundDownload() {
         val state = _uiState.value
         val rawUrl = state.url.trim()
         if (rawUrl.isBlank()) {
@@ -153,105 +177,42 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
         if (!MediaSaverApp.engineReady.value) {
-            _uiState.update { it.copy(errorMessage = "جاري تهيئة محرك التحميل، انتظر لحظات وأعد المحاولة") }
+            _uiState.update { it.copy(errorMessage = "جاري تهيئة محرك التحميل، انتظر لحظات") }
             return
         }
 
-        val processId = UUID.randomUUID().toString()
-        currentProcessId = processId
-
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isDownloading = true,
-                    progress = 0f,
-                    errorMessage = null,
-                    successMessage = null,
-                    statusMessage = "جاري بدء التحميل..."
-                )
-            }
-
-            try {
-                val outputDir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "MediaSaver"
-                ).apply { if (!exists()) mkdirs() }
-
-                val request = YoutubeDLRequest(rawUrl).apply {
-                    addOption("--no-playlist")
-                    addOption("--no-mtime")
-                    addOption("-o", File(outputDir, "%(title).80B.%(ext)s").absolutePath)
-
-                    if (state.mode == DownloadMode.AUDIO) {
-                        addOption("-x")
-                        addOption("--audio-format", state.selectedAudioFormat)
-                        addOption("--audio-quality", "0")
-                    } else {
-                        val height = state.selectedQuality.height
-                        if (height != null) {
-                            addOption(
-                                "-f",
-                                "bestvideo[height<=${height}]+bestaudio/best[height<=${height}]/best"
-                            )
-                        } else {
-                            addOption("-f", "bestvideo+bestaudio/best")
-                        }
-                        addOption("--merge-output-format", "mp4")
-                    }
-                }
-
-                withContext(Dispatchers.IO) {
-                    YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
-                        _uiState.update {
-                            it.copy(
-                                progress = progress.coerceIn(0f, 100f),
-                                statusMessage = if (line.isNotBlank()) line.take(90) else "جاري التحميل..."
-                            )
-                        }
-                    }
-                }
-
-                // تحديث المعرض ومدير الملفات ليظهر الملف الجديد فوراً
-                MediaScannerConnection.scanFile(
-                    getApplication(),
-                    arrayOf(outputDir.absolutePath),
-                    null,
-                    null
-                )
-
-                _uiState.update {
-                    it.copy(
-                        isDownloading = false,
-                        progress = 100f,
-                        successMessage = "تم الحفظ في مجلد: Downloads/MediaSaver",
-                        statusMessage = "اكتمل التحميل بنجاح"
-                    )
-                }
-            } catch (e: Exception) {
-                val msg = e.localizedMessage ?: "فشل التحميل"
-                _uiState.update {
-                    it.copy(
-                        isDownloading = false,
-                        progress = 0f,
-                        errorMessage = if (msg.contains("cancel", ignoreCase = true)) {
-                            "تم إلغاء التحميل"
-                        } else {
-                            "خطأ أثناء التحميل: $msg"
-                        },
-                        statusMessage = "توقفت العملية"
-                    )
-                }
-            } finally {
-                currentProcessId = null
-            }
+        val isAudio = state.mode == DownloadMode.AUDIO
+        val modeLabel = if (isAudio) {
+            "صوت ${state.selectedAudioFormat.uppercase()}"
+        } else {
+            "فيديو ${state.selectedQuality.label}"
         }
+
+        val intent = Intent(getApplication(), DownloadService::class.java).apply {
+            action = DownloadService.ACTION_START
+            putExtra(DownloadService.EXTRA_URL, rawUrl)
+            putExtra(DownloadService.EXTRA_TITLE, state.mediaInfo?.title ?: "مقطع وسائط")
+            putExtra(DownloadService.EXTRA_IS_AUDIO, isAudio)
+            putExtra(DownloadService.EXTRA_HEIGHT, state.selectedQuality.height ?: -1)
+            putExtra(DownloadService.EXTRA_AUDIO_FORMAT, state.selectedAudioFormat)
+            putExtra(DownloadService.EXTRA_MODE_LABEL, modeLabel)
+        }
+        ContextCompat.startForegroundService(getApplication(), intent)
     }
 
     fun cancelDownload() {
-        val pid = currentProcessId ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            YoutubeDL.getInstance().destroyProcessById(pid)
+        val intent = Intent(getApplication(), DownloadService::class.java).apply {
+            action = DownloadService.ACTION_CANCEL
         }
+        getApplication<Application>().startService(intent)
+    }
+
+    fun removeHistoryItem(id: String) {
+        HistoryStore.removeRecord(id)
+    }
+
+    fun clearHistory() {
+        HistoryStore.clearAll()
     }
 
     fun updateEngine() {
@@ -264,8 +225,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                 it.copy(
                     isUpdatingEngine = true,
                     errorMessage = null,
-                    successMessage = null,
-                    statusMessage = "جاري تحديث محرك yt-dlp..."
+                    successMessage = null
                 )
             }
             try {
@@ -278,16 +238,14 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.update {
                     it.copy(
                         isUpdatingEngine = false,
-                        successMessage = "حالة تحديث المحرك: ${status?.name ?: "مكتمل"}",
-                        statusMessage = "المحرك محدث وجاهز"
+                        successMessage = "حالة تحديث المحرك: ${status?.name ?: "مكتمل"}"
                     )
                 }
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
                         isUpdatingEngine = false,
-                        errorMessage = "تعذّر تحديث المحرك: ${e.localizedMessage ?: "خطأ في الاتصال"}",
-                        statusMessage = "فشل التحديث"
+                        errorMessage = "تعذّر تحديث المحرك: ${e.localizedMessage ?: "خطأ في الاتصال"}"
                     )
                 }
             }
