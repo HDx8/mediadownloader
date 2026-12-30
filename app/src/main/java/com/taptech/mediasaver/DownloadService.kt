@@ -299,6 +299,67 @@ class DownloadService : Service() {
             val useCustom = !AppPrefs.customTreeUri.value.isNullOrBlank()
             val workDir = if (useCustom) File(cacheDir, "direct_resumable").apply { mkdirs() } else AppPrefs.resolvePresetDirectory()
             val rawName = if (task.title.isNotBlank() && task.title != "Media") task.title else UrlUtils.guessFileNameFromUrl(task.url)
+
+            // IDM-style multi-connection segmented download when server supports Range
+            val desiredSegments = AppPrefs.segmentsCount.value
+            val segDir = File(workDir, "${task.id}_segs")
+            val segProbe = if (desiredSegments > 1) SegmentedDownloader.probeRangeSupport(task.url) else RangeProbe(false, -1L)
+            if (SegmentedDownloader.shouldUseSegmented(segProbe, desiredSegments)) {
+                val finalFile = resolveTargetFile(workDir, rawName, task.conflictPolicy)
+                var lastNotifTime = 0L
+                val badge = task.modeLabel.ifBlank { s.badgeFile }
+                updateTask(task.id) { it.copy(modeLabel = "$badge • ${desiredSegments}x") }
+
+                val mergedBytes = SegmentedDownloader.downloadSegmented(
+                    urlStr = task.url,
+                    segDir = segDir,
+                    finalFile = finalFile,
+                    totalBytes = segProbe.totalBytes,
+                    segments = desiredSegments,
+                    isStopped = { pausedIds.contains(task.id) || cancelledIds.contains(task.id) },
+                    isCancelled = { cancelledIds.contains(task.id) },
+                    onProgress = { dl, total, spd ->
+                        val pct = if (total > 0L) (dl * 100f / total).coerceIn(0f, 100f) else 0f
+                        val speedStr = UrlUtils.formatSpeed(spd)
+                        val sizeStr = "${UrlUtils.formatBytes(dl)} / ${UrlUtils.formatBytes(total)}"
+                        updateTask(task.id) { it.copy(progress = pct, speedText = speedStr, sizeText = sizeStr) }
+                        val now = System.currentTimeMillis()
+                        if (now - lastNotifTime >= 900L) {
+                            lastNotifTime = now
+                            refreshForegroundNotification()
+                        }
+                    }
+                )
+
+                val finalPath = if (useCustom) {
+                    moveToCustomFolderIfNeeded(finalFile)
+                } else {
+                    MediaScannerConnection.scanFile(applicationContext, arrayOf(finalFile.absolutePath), null, null)
+                    finalFile.absolutePath
+                }
+
+                HistoryStore.addRecord(
+                    DownloadRecord(
+                        title = finalFile.name,
+                        url = task.url,
+                        modeLabel = "$badge • ${desiredSegments}x",
+                        itemType = MediaItemType.FILE,
+                        filePath = finalPath
+                    )
+                )
+                updateTask(task.id) {
+                    it.copy(
+                        title = finalFile.name,
+                        status = TaskStatus.COMPLETED,
+                        progress = 100f,
+                        speedText = "—",
+                        sizeText = UrlUtils.formatBytes(mergedBytes)
+                    )
+                }
+                notifyCompleted(finalFile.name, s.notifCompleted)
+                return
+            }
+
             val partFile = File(workDir, "${task.id}_$rawName.part")
             var existingBytes = if (partFile.exists()) partFile.length() else 0L
 
@@ -408,6 +469,7 @@ class DownloadService : Service() {
                 // Clean up partial file on cancel
                 val workDir = if (!AppPrefs.customTreeUri.value.isNullOrBlank()) File(cacheDir, "direct_resumable") else AppPrefs.resolvePresetDirectory()
                 workDir.listFiles()?.filter { it.name.startsWith("${task.id}_") && it.name.endsWith(".part") }?.forEach { it.delete() }
+                File(workDir, "${task.id}_segs").deleteRecursively()
             }
             updateTask(task.id) {
                 it.copy(

@@ -15,6 +15,8 @@ object AppPrefs {
     private const val KEY_SAVE_PRESET = "save_folder_preset"
     private const val KEY_CUSTOM_TREE_URI = "save_custom_tree_uri"
     private const val KEY_CUSTOM_TREE_LABEL = "save_custom_tree_label"
+    private const val KEY_SEGMENTS_COUNT = "idm_segments_count"
+    private const val KEY_ADBLOCK_ENABLED = "browser_adblock_enabled"
 
     const val DEFAULT_PRESET = "Downloads/MediaSaver"
     val PRESET_FOLDERS = listOf(
@@ -41,6 +43,12 @@ object AppPrefs {
     private val _savePreset = MutableStateFlow(DEFAULT_PRESET)
     val savePreset: StateFlow<String> = _savePreset.asStateFlow()
 
+    private val _segmentsCount = MutableStateFlow(4)
+    val segmentsCount: StateFlow<Int> = _segmentsCount.asStateFlow()
+
+    private val _adBlockEnabled = MutableStateFlow(true)
+    val adBlockEnabled: StateFlow<Boolean> = _adBlockEnabled.asStateFlow()
+
     fun init(context: Context) {
         if (prefs == null) {
             val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -59,6 +67,8 @@ object AppPrefs {
             } else {
                 preset
             }
+            _segmentsCount.value = sp.getInt(KEY_SEGMENTS_COUNT, 4).coerceIn(1, 8)
+            _adBlockEnabled.value = sp.getBoolean(KEY_ADBLOCK_ENABLED, true)
         }
     }
 
@@ -113,6 +123,17 @@ object AppPrefs {
     }
 
     fun getLastUpdateMs(): Long = prefs?.getLong(KEY_LAST_UPDATE_MS, 0L) ?: 0L
+
+    fun setSegmentsCount(count: Int) {
+        val safe = count.coerceIn(1, 8)
+        _segmentsCount.value = safe
+        prefs?.edit()?.putInt(KEY_SEGMENTS_COUNT, safe)?.apply()
+    }
+
+    fun setAdBlockEnabled(enabled: Boolean) {
+        _adBlockEnabled.value = enabled
+        prefs?.edit()?.putBoolean(KEY_ADBLOCK_ENABLED, enabled)?.apply()
+    }
 
     fun setLastUpdateMs(ms: Long) {
         prefs?.edit()?.putLong(KEY_LAST_UPDATE_MS, ms)?.apply()

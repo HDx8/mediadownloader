@@ -48,7 +48,10 @@ data class DownloaderUiState(
     val mode: DownloadMode = DownloadMode.VIDEO,
     val selectedHeight: Int? = null,
     val selectedAudioFormat: String = "mp3",
-    val pendingConflictFileName: String? = null
+    val pendingConflictFileName: String? = null,
+    val incomingPack: LinkPack? = null,
+    val showPackBuilder: Boolean = false,
+    val packBuilderInitialItems: List<PackItem> = emptyList()
 )
 
 class DownloaderViewModel(application: Application) : AndroidViewModel(application) {
@@ -61,8 +64,97 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     private var lastFetchedUrl: String = ""
     private var autoFetchJob: Job? = null
 
+    fun handleIncomingTextOrUri(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return false
+        if (PackLinkCodec.containsPackLink(trimmed)) {
+            val pack = PackLinkCodec.decodePack(trimmed)
+            if (pack != null) {
+                _uiState.update { it.copy(incomingPack = pack, errorSummary = null, errorRaw = null) }
+                return true
+            }
+        }
+        val urlRegex = Regex("https?://\\S+")
+        val foundUrl = urlRegex.find(trimmed)?.value ?: trimmed
+        updateUrl(foundUrl, fetchImmediately = true)
+        return false
+    }
+
+    fun dismissIncomingPack() {
+        _uiState.update { it.copy(incomingPack = null) }
+    }
+
+    fun openPackBuilder(prefillFromTasks: Boolean = false) {
+        val initial = if (prefillFromTasks) {
+            DownloadService.tasks.value
+                .distinctBy { it.url }
+                .map { PackItem(url = it.url, title = it.title, isDirectFile = it.isDirectFile) }
+        } else {
+            emptyList()
+        }
+        _uiState.update { it.copy(showPackBuilder = true, packBuilderInitialItems = initial) }
+    }
+
+    fun dismissPackBuilder() {
+        _uiState.update { it.copy(showPackBuilder = false, packBuilderInitialItems = emptyList()) }
+    }
+
+    fun downloadPackItems(items: List<PackItem>) {
+        if (items.isEmpty()) return
+        val s = stringsFor(AppPrefs.language.value)
+        var serviceAlreadyActive = DownloadService.tasks.value.any {
+            it.status == TaskStatus.QUEUED || it.status == TaskStatus.DOWNLOADING
+        }
+
+        for (item in items) {
+            val rawUrl = item.url.trim()
+            if (rawUrl.isBlank()) continue
+            val isDirect = item.isDirectFile || UrlUtils.isDirectFileUrl(rawUrl)
+            val fallbackTitle = if (isDirect) {
+                UrlUtils.guessFileNameFromUrl(rawUrl)
+            } else {
+                rawUrl.substringAfter("://").substringBefore("/").ifBlank { "Media" }
+            }
+            val title = item.title.ifBlank { fallbackTitle }
+            val modeLabel = if (isDirect) {
+                UrlUtils.extractExtension(fallbackTitle).ifBlank { s.badgeFile }
+            } else {
+                "${s.badgeVideo} ${s.bestQuality}"
+            }
+
+            val intent = Intent(getApplication(), DownloadService::class.java).apply {
+                action = DownloadService.ACTION_START
+                putExtra(DownloadService.EXTRA_URL, rawUrl)
+                putExtra(DownloadService.EXTRA_TITLE, title)
+                putExtra(DownloadService.EXTRA_IS_DIRECT_FILE, isDirect)
+                putExtra(DownloadService.EXTRA_IS_AUDIO, false)
+                putExtra(DownloadService.EXTRA_HEIGHT, -1)
+                putExtra(DownloadService.EXTRA_AUDIO_FORMAT, "mp3")
+                putExtra(DownloadService.EXTRA_MODE_LABEL, modeLabel)
+                putExtra(DownloadService.EXTRA_CONFLICT_POLICY, ConflictPolicy.DUPLICATE.name)
+            }
+
+            if (serviceAlreadyActive) {
+                getApplication<Application>().startService(intent)
+            } else {
+                ContextCompat.startForegroundService(getApplication(), intent)
+                serviceAlreadyActive = true
+            }
+        }
+
+        _uiState.update { it.copy(incomingPack = null, errorSummary = null, errorRaw = null) }
+    }
+
     fun updateUrl(newUrl: String, fetchImmediately: Boolean = false) {
         val cleaned = newUrl.trim()
+        if (PackLinkCodec.containsPackLink(cleaned)) {
+            val pack = PackLinkCodec.decodePack(cleaned)
+            if (pack != null) {
+                autoFetchJob?.cancel()
+                _uiState.update { it.copy(incomingPack = pack, errorSummary = null, errorRaw = null) }
+                return
+            }
+        }
         val urlChanged = cleaned != _uiState.value.url.trim()
         val isDirect = (cleaned.startsWith("http://") || cleaned.startsWith("https://")) &&
             UrlUtils.isDirectFileUrl(cleaned)

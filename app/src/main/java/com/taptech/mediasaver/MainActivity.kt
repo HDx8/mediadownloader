@@ -1,5 +1,17 @@
 package com.taptech.mediasaver
 
+import androidx.compose.material.icons.filled.Language
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.runtime.mutableStateListOf
+
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -125,12 +137,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-            if (!sharedText.isNullOrBlank()) {
-                val urlRegex = Regex("https?://\\S+")
-                val foundUrl = urlRegex.find(sharedText)?.value ?: sharedText.trim()
-                viewModel.updateUrl(foundUrl, fetchImmediately = true)
+        when (intent?.action) {
+            Intent.ACTION_VIEW -> {
+                val dataUri = intent.dataString
+                if (!dataUri.isNullOrBlank()) {
+                    viewModel.handleIncomingTextOrUri(dataUri)
+                }
+            }
+            Intent.ACTION_SEND -> {
+                if (intent.type == "text/plain") {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!sharedText.isNullOrBlank()) {
+                        viewModel.handleIncomingTextOrUri(sharedText)
+                    }
+                }
             }
         }
     }
@@ -145,6 +165,7 @@ fun MediaSaverMainScaffold(
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
+    var activePlayer by remember { mutableStateOf<PlayerRequest?>(null) }
 
     val state by viewModel.uiState.collectAsState()
     val history by viewModel.history.collectAsState()
@@ -181,10 +202,16 @@ fun MediaSaverMainScaffold(
                     }
                 },
                 actions = {
-                    if (selectedTab == 1 && history.isNotEmpty()) {
+                    if (selectedTab == 2 && history.isNotEmpty()) {
                         IconButton(onClick = { viewModel.clearHistory() }) {
                             Icon(Icons.Default.DeleteSweep, contentDescription = s.clearHistoryDesc)
                         }
+                    }
+                    IconButton(onClick = { viewModel.openPackBuilder(prefillFromTasks = false) }) {
+                        Icon(
+                            Icons.Default.Share,
+                            contentDescription = if (currentLang == AppLanguage.AR) "مشاركة حزمة روابط" else "Share Link Pack"
+                        )
                     }
                     IconButton(onClick = { showSettings = true }) {
                         Icon(Icons.Default.Settings, contentDescription = s.settingsTitle)
@@ -204,6 +231,12 @@ fun MediaSaverMainScaffold(
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.Language, null) },
+                    label = { Text(if (currentLang == AppLanguage.AR) "المتصفح" else "Browser") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
                     icon = {
                         BadgedBox(
                             badge = {
@@ -221,10 +254,31 @@ fun MediaSaverMainScaffold(
         }
     ) { paddingValues ->
         Box(modifier = Modifier.fillMaxSize().padding(paddingValues)) {
-            if (selectedTab == 0) {
-                DownloaderTab(viewModel, currentLang, s)
-            } else {
-                HistoryTab(history = history, s = s, onDelete = { viewModel.removeHistoryItem(it) })
+            when (selectedTab) {
+                0 -> DownloaderTab(viewModel, currentLang, s)
+                1 -> BrowserTab(
+                    isAr = currentLang == AppLanguage.AR,
+                    cancelLabel = s.cancelBtn,
+                    onSendToDownloader = { url, title, isDirect ->
+                        if (isDirect) {
+                            viewModel.downloadPackItems(listOf(PackItem(url = url, title = title, isDirectFile = true)))
+                        } else {
+                            viewModel.updateUrl(url, fetchImmediately = true)
+                        }
+                        selectedTab = 0
+                    },
+                    onPlayMedia = { url, title ->
+                        activePlayer = PlayerRequest(source = url, title = title)
+                    }
+                )
+                else -> HistoryTab(
+                    history = history,
+                    s = s,
+                    onDelete = { viewModel.removeHistoryItem(it) },
+                    onPlay = { record ->
+                        activePlayer = PlayerRequest(source = record.filePath, title = record.title)
+                    }
+                )
             }
         }
     }
@@ -276,6 +330,35 @@ fun MediaSaverMainScaffold(
                     }
                 }
             }
+        )
+    }
+
+    val incomingPack = state.incomingPack
+    if (incomingPack != null) {
+        IncomingPackDialog(
+            pack = incomingPack,
+            isAr = currentLang == AppLanguage.AR,
+            cancelLabel = s.cancelBtn,
+            onDismiss = { viewModel.dismissIncomingPack() },
+            onDownloadItems = { selectedItems -> viewModel.downloadPackItems(selectedItems) }
+        )
+    }
+
+    if (state.showPackBuilder) {
+        PackBuilderDialog(
+            initialItems = state.packBuilderInitialItems,
+            isAr = currentLang == AppLanguage.AR,
+            cancelLabel = s.cancelBtn,
+            onDismiss = { viewModel.dismissPackBuilder() }
+        )
+    }
+
+    val playerReq = activePlayer
+    if (playerReq != null) {
+        InAppPlayerDialog(
+            request = playerReq,
+            isAr = currentLang == AppLanguage.AR,
+            onDismiss = { activePlayer = null }
         )
     }
 }
@@ -521,6 +604,29 @@ fun DownloaderTab(viewModel: DownloaderViewModel, lang: AppLanguage, s: AppStrin
         }
 
         // Multi-download Queue Cards with Pause / Resume / Cancel
+        if (tasks.size >= 2) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isAr) "قائمة التحميل (${tasks.size})" else "Download Queue (${tasks.size})",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = AccentTeal
+                )
+                TextButton(onClick = { viewModel.openPackBuilder(prefillFromTasks = true) }) {
+                    Icon(Icons.Default.Share, null, modifier = Modifier.size(16.dp), tint = AccentCyan)
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (isAr) "مشاركة كرابط واحد" else "Share as pack",
+                        color = AccentCyan,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
         tasks.forEach { task ->
             val isRunning = task.status == TaskStatus.DOWNLOADING
             val isQueued = task.status == TaskStatus.QUEUED
@@ -645,7 +751,8 @@ fun DownloaderTab(viewModel: DownloaderViewModel, lang: AppLanguage, s: AppStrin
 fun HistoryTab(
     history: List<DownloadRecord>,
     s: AppStrings,
-    onDelete: (String) -> Unit
+    onDelete: (String) -> Unit,
+    onPlay: (DownloadRecord) -> Unit = {}
 ) {
     val context = LocalContext.current
     val dateFormat = remember { SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()) }
@@ -683,7 +790,10 @@ fun HistoryTab(
                     }
                     Text(item.title, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = { openStoredFile(context, item.filePath, isShare = false) }) {
+                        TextButton(onClick = {
+                            if (item.itemType != MediaItemType.FILE) onPlay(item)
+                            else openStoredFile(context, item.filePath, isShare = false)
+                        }) {
                             Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text(s.openBtn)
@@ -761,6 +871,23 @@ fun SettingsDialog(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val segCount by AppPrefs.segmentsCount.collectAsState()
+                Text(
+                    text = if (currentLang == AppLanguage.AR) "مسارات التحميل (IDM): $segCount" else "Download Threads (IDM): $segCount",
+                    fontWeight = FontWeight.Bold,
+                    color = AccentCyan,
+                    fontSize = 14.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(1, 2, 4, 8).forEach { count ->
+                        FilterChip(
+                            selected = segCount == count,
+                            onClick = { AppPrefs.setSegmentsCount(count) },
+                            label = { Text("${count}x", fontSize = 12.sp) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
                     Text(s.languageLabel, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         AppLanguage.entries.forEach { lang ->
@@ -815,4 +942,340 @@ private fun openStoredFile(context: android.content.Context, pathOrUri: String, 
     } catch (e: Exception) {
         Toast.makeText(context, e.localizedMessage ?: "Error", Toast.LENGTH_SHORT).show()
     }
+}
+
+
+@Composable
+fun IncomingPackDialog(
+    pack: LinkPack,
+    isAr: Boolean,
+    cancelLabel: String,
+    onDismiss: () -> Unit,
+    onDownloadItems: (List<PackItem>) -> Unit
+) {
+    val selectedUrls = remember(pack) {
+        mutableStateListOf<String>().apply { addAll(pack.items.map { it.url }) }
+    }
+    val allSelected = selectedUrls.size == pack.items.size && pack.items.isNotEmpty()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = if (pack.name.isNotBlank()) pack.name
+                    else if (isAr) "حزمة روابط مشتركة" else "Shared Link Pack",
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
+                    fontSize = 18.sp
+                )
+                Text(
+                    text = if (isAr) "${pack.items.size} رابط — اختر ما تريد تحميله"
+                    else "${pack.items.size} links — choose what to download",
+                    color = TextMuted,
+                    fontSize = 12.sp
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isAr) "المحدد: ${selectedUrls.size}/${pack.items.size}"
+                        else "Selected: ${selectedUrls.size}/${pack.items.size}",
+                        color = AccentCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    TextButton(
+                        onClick = {
+                            if (allSelected) {
+                                selectedUrls.clear()
+                            } else {
+                                selectedUrls.clear()
+                                selectedUrls.addAll(pack.items.map { it.url })
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = if (allSelected) {
+                                if (isAr) "إلغاء الكل" else "Clear all"
+                            } else {
+                                if (isAr) "تحديد الكل" else "Select all"
+                            },
+                            color = AccentTeal,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(pack.items, key = { it.url }) { item ->
+                        val isChecked = selectedUrls.contains(item.url)
+                        val displayTitle = item.title.ifBlank {
+                            if (item.isDirectFile) UrlUtils.guessFileNameFromUrl(item.url)
+                            else item.url.substringAfter("://").take(45)
+                        }
+                        val badgeLabel = if (item.isDirectFile) {
+                            UrlUtils.extractExtension(UrlUtils.guessFileNameFromUrl(item.url)).ifBlank {
+                                if (isAr) "ملف" else "FILE"
+                            }
+                        } else {
+                            if (isAr) "وسائط" else "MEDIA"
+                        }
+                        val badgeColor = if (item.isDirectFile) Color(0xFFF59E0B) else AccentTeal
+
+                        Surface(
+                            color = BgDark,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                if (isChecked) selectedUrls.remove(item.url) else selectedUrls.add(item.url)
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        if (checked) {
+                                            if (!selectedUrls.contains(item.url)) selectedUrls.add(item.url)
+                                        } else {
+                                            selectedUrls.remove(item.url)
+                                        }
+                                    },
+                                    colors = CheckboxDefaults.colors(checkedColor = AccentTeal)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Surface(
+                                            color = badgeColor.copy(alpha = 0.2f),
+                                            shape = RoundedCornerShape(5.dp)
+                                        ) {
+                                            Text(
+                                                text = badgeLabel,
+                                                color = badgeColor,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = displayTitle,
+                                            color = TextPrimary,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Text(
+                                        text = item.url,
+                                        color = TextMuted,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { onDownloadItems(pack.items) },
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(if (isAr) "تحميل الكل" else "Download All", fontSize = 12.sp, color = AccentCyan)
+                }
+                Button(
+                    onClick = {
+                        val chosen = pack.items.filter { selectedUrls.contains(it.url) }
+                        if (chosen.isNotEmpty()) onDownloadItems(chosen)
+                    },
+                    enabled = selectedUrls.isNotEmpty(),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = if (isAr) "تحميل (${selectedUrls.size})" else "Get (${selectedUrls.size})",
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(cancelLabel)
+            }
+        }
+    )
+}
+
+@Composable
+fun PackBuilderDialog(
+    initialItems: List<PackItem>,
+    isAr: Boolean,
+    cancelLabel: String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var packName by remember { mutableStateOf("") }
+    var inputText by remember { mutableStateOf("") }
+    val items = remember(initialItems) {
+        mutableStateListOf<PackItem>().apply { addAll(initialItems) }
+    }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+
+    fun addUrlsFromInput() {
+        val urls = PackLinkCodec.extractWebUrls(inputText)
+        if (urls.isEmpty()) {
+            statusMsg = if (isAr) "أدخل رابطاً صالحاً يبدأ بـ http أو https" else "Enter valid http/https links"
+            return
+        }
+        var added = 0
+        for (u in urls) {
+            if (items.none { it.url == u }) {
+                val isDirect = UrlUtils.isDirectFileUrl(u)
+                val title = if (isDirect) UrlUtils.guessFileNameFromUrl(u) else ""
+                items.add(PackItem(url = u, title = title, isDirectFile = isDirect))
+                added++
+            }
+        }
+        inputText = ""
+        statusMsg = if (added > 0) {
+            if (isAr) "تمت إضافة $added رابط" else "Added $added link(s)"
+        } else {
+            if (isAr) "الروابط مضافة مسبقاً" else "Links already added"
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark,
+        title = {
+            Text(
+                text = if (isAr) "مشاركة عدة روابط في رابط واحد" else "Share Multiple Links as One",
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                fontSize = 17.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = packName,
+                    onValueChange = { packName = it },
+                    label = { Text(if (isAr) "اسم الحزمة (اختياري)" else "Pack name (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = inputText,
+                    onValueChange = { inputText = it },
+                    label = { Text(if (isAr) "الصق رابطاً أو عدة روابط" else "Paste one or more links") },
+                    maxLines = 3,
+                    trailingIcon = {
+                        IconButton(onClick = { addUrlsFromInput() }) {
+                            Icon(Icons.Default.Add, contentDescription = "Add", tint = AccentTeal)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                val msg = statusMsg
+                if (msg != null) {
+                    Text(msg, color = AccentCyan, fontSize = 11.sp)
+                }
+
+                if (items.isNotEmpty()) {
+                    Text(
+                        text = if (isAr) "الروابط المضافة (${items.size}):" else "Links (${items.size}):",
+                        color = TextMuted,
+                        fontSize = 12.sp
+                    )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 180.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(items, key = { it.url }) { item ->
+                            Surface(
+                                color = BgDark,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = item.title.ifBlank { item.url },
+                                        color = TextPrimary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { items.remove(item) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Default.Close, null, tint = Color(0xFFEF4444), modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (inputText.isNotBlank()) addUrlsFromInput()
+                    if (items.isEmpty()) return@Button
+                    val shareLink = PackLinkCodec.encodePack(LinkPack(name = packName.trim(), items = items.toList()))
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Thunder Pack", shareLink))
+                    val shareText = if (packName.isNotBlank()) "${packName.trim()}\n$shareLink" else shareLink
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, shareText)
+                    }
+                    context.startActivity(
+                        Intent.createChooser(
+                            shareIntent,
+                            if (isAr) "مشاركة رابط الحزمة" else "Share Pack Link"
+                        )
+                    )
+                    onDismiss()
+                },
+                enabled = items.isNotEmpty() || inputText.isNotBlank(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(Icons.Default.Share, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (isAr) "إنشاء ومشاركة" else "Create & Share", fontSize = 13.sp)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(cancelLabel)
+            }
+        }
+    )
 }
