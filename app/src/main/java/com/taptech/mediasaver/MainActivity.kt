@@ -73,13 +73,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val BgDark = Color(0xFF0F172A)
-private val SurfaceDark = Color(0xFF1E293B)
-private val CardBorder = Color(0xFF334155)
-private val AccentTeal = Color(0xFF00C2A8)
-private val AccentCyan = Color(0xFF4DD0E1)
-private val TextPrimary = Color(0xFFF1F5F9)
-private val TextMuted = Color(0xFF94A3B8)
+ val BgDark = Color(0xFF0F172A)
+ val SurfaceDark = Color(0xFF1E293B)
+ val CardBorder = Color(0xFF334155)
+ val AccentTeal = Color(0xFF00C2A8)
+ val AccentCyan = Color(0xFF4DD0E1)
+ val TextPrimary = Color(0xFFF1F5F9)
+ val TextMuted = Color(0xFF94A3B8)
 
 class MainActivity : ComponentActivity() {
     private val viewModel: DownloaderViewModel by viewModels()
