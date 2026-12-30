@@ -2,6 +2,7 @@ package com.taptech.mediasaver
 
 import android.annotation.SuppressLint
 import android.net.Uri
+import android.os.Message
 import android.webkit.DownloadListener
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -10,7 +11,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -39,13 +39,50 @@ data class SniffedMedia(
     val isDirect: Boolean
 )
 
+// Expanded Brave-style ad, popup, popunder & tracker filter list
 private val AD_HOST_KEYWORDS = listOf(
     "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google",
+    "pagead2.googlesyndication.com", "analytics.google.com", "googletagmanager.com",
     "ads.pubmatic.com", "adnxs.com", "taboola.com", "outbrain.com", "popads.net",
     "popcash.net", "propellerads.com", "exoclick.com", "mgid.com", "adsterra.com",
-    "criteo.com", "scorecardresearch.com", "pagead2.googlesyndication.com", "analytics.google.com",
-    "amazon-adsystem.com", "facebook.net/en_US/fbevents", "unityads.unity3d.com"
+    "criteo.com", "scorecardresearch.com", "amazon-adsystem.com", "fbevents.js",
+    "unityads.unity3d.com", "juicyads.com", "trafficjunky.com", "trafficstars.com",
+    "clickadu.com", "hilltopads.com", "monetag.com", "admaven.com", "onclkds.com",
+    "revcontent.com", "zergnet.com", "bidswitch.net", "rubiconproject.com",
+    "openx.net", "casalemedia.com", "smartadserver.com", "advertising.com",
+    "moatads.com", "quantserve.com", "zedo.com", "adform.net", "adroll.com",
+    "media.net", "pushwoosh.com", "onesignal.com", "hotjar.com", "mixpanel.com",
+    "ad-delivery.net", "profitablegatecpm.com", "highrevenuegate.com", "topcreativeformat.com"
 )
+
+private val COSMETIC_AD_BLOCK_JS = """
+(function() {
+  try {
+    var styleId = 'thunder-shield-css';
+    if (!document.getElementById(styleId)) {
+      var st = document.createElement('style');
+      st.id = styleId;
+      st.innerHTML = [
+        '.adsbygoogle',
+        '[id^="div-gpt-ad"]',
+        '[id^="google_ads_"]',
+        '[class*="ad-banner"]',
+        '[class*="ad_banner"]',
+        '[class*="popup-overlay"]',
+        '[class*="pop-overlay"]',
+        '[class*="interstitial"]',
+        'iframe[src*="doubleclick"]',
+        'iframe[src*="googlesyndication"]',
+        'iframe[src*="popads"]',
+        'iframe[src*="adsterra"]',
+        'iframe[src*="exoclick"]'
+      ].join(',') + ' { display:none !important; visibility:hidden !important; height:0 !important; width:0 !important; pointer-events:none !important; }';
+      document.head.appendChild(st);
+    }
+    window.open = function() { return null; };
+  } catch (e) {}
+})();
+""".trimIndent()
 
 private val SNIFF_EXTENSIONS = listOf(
     ".mp4", ".m3u8", ".webm", ".mkv", ".mov", ".avi",
@@ -59,6 +96,14 @@ private const val DESKTOP_USER_AGENT =
 private fun isAdUrl(url: String): Boolean {
     val lower = url.lowercase()
     return AD_HOST_KEYWORDS.any { lower.contains(it) }
+}
+
+private fun isBlockedPopupScheme(url: String): Boolean {
+    val lower = url.lowercase()
+    return lower.startsWith("intent://") ||
+        lower.startsWith("market://") ||
+        lower.startsWith("itms-apps://") ||
+        lower.startsWith("tg://resolve") && isAdUrl(lower)
 }
 
 private fun detectSniffedMedia(rawUrl: String): SniffedMedia? {
@@ -94,6 +139,7 @@ fun BrowserTab(
     var addressText by remember { mutableStateOf("https://www.google.com") }
     var currentUrl by remember { mutableStateOf("https://www.google.com") }
     var loadProgress by remember { mutableIntStateOf(0) }
+    var blockedCount by remember { mutableIntStateOf(0) }
     var showDetectedDialog by remember { mutableStateOf(false) }
 
     val detectedList = remember { mutableStateListOf<SniffedMedia>() }
@@ -110,6 +156,7 @@ fun BrowserTab(
         }
         detectedList.clear()
         seenUrls.clear()
+        blockedCount = 0
         currentUrl = target
         addressText = target
         webViewRef?.loadUrl(target)
@@ -161,7 +208,7 @@ fun BrowserTab(
 
                 Spacer(Modifier.height(6.dp))
 
-                // Quick Toggles: AdBlock + Desktop Mode + Sniffer Badge + Grab Page
+                // Quick Toggles: Brave-style Shield + Desktop Mode + Sniffer Badge + Grab Page
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -171,7 +218,14 @@ fun BrowserTab(
                         FilterChip(
                             selected = adBlockEnabled,
                             onClick = { AppPrefs.setAdBlockEnabled(!adBlockEnabled) },
-                            label = { Text(if (isAr) "مانع إعلانات" else "AdBlock", fontSize = 11.sp) },
+                            label = {
+                                val label = if (adBlockEnabled && blockedCount > 0) {
+                                    if (isAr) "حماية ($blockedCount)" else "Shield ($blockedCount)"
+                                } else {
+                                    if (isAr) "حماية" else "Shield"
+                                }
+                                Text(label, fontSize = 11.sp)
+                            },
                             leadingIcon = { Icon(Icons.Default.Shield, null, modifier = Modifier.size(14.dp)) }
                         )
                         FilterChip(
@@ -232,7 +286,7 @@ fun BrowserTab(
             )
         }
 
-        // Embedded WebView
+        // Embedded WebView with Brave-style popup & ad blocking
         AndroidView(
             factory = { ctx ->
                 WebView(ctx).apply {
@@ -241,11 +295,27 @@ fun BrowserTab(
                     settings.databaseEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    // Strict popup blocking: route popups to onCreateWindow and drop them
+                    settings.setSupportMultipleWindows(true)
+                    settings.javaScriptCanOpenWindowsAutomatically = false
                     applyDesktopMode(this, desktopMode)
 
                     webChromeClient = object : WebChromeClient() {
                         override fun onProgressChanged(view: WebView?, newProgress: Int) {
                             loadProgress = newProgress
+                        }
+
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: Message?
+                        ): Boolean {
+                            if (AppPrefs.adBlockEnabled.value) {
+                                view?.post { blockedCount++ }
+                                return false // Block popup / popunder completely
+                            }
+                            return super.onCreateWindow(view, isDialog, isUserGesture, resultMsg)
                         }
                     }
 
@@ -255,6 +325,24 @@ fun BrowserTab(
                                 currentUrl = url
                                 addressText = url
                             }
+                            if (AppPrefs.adBlockEnabled.value) {
+                                view?.evaluateJavascript(COSMETIC_AD_BLOCK_JS, null)
+                            }
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val reqUrl = request?.url?.toString() ?: return false
+                            if (AppPrefs.adBlockEnabled.value && (isAdUrl(reqUrl) || isBlockedPopupScheme(reqUrl))) {
+                                view?.post { blockedCount++ }
+                                return true // Block redirect to ad / malicious popup
+                            }
+                            if (reqUrl.startsWith("thunder://", true)) {
+                                return true
+                            }
+                            return false
                         }
 
                         override fun shouldInterceptRequest(
@@ -263,6 +351,7 @@ fun BrowserTab(
                         ): WebResourceResponse? {
                             val reqUrl = request?.url?.toString() ?: return null
                             if (AppPrefs.adBlockEnabled.value && isAdUrl(reqUrl)) {
+                                view?.post { blockedCount++ }
                                 return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                             }
                             val found = detectSniffedMedia(reqUrl)

@@ -12,8 +12,8 @@ android {
         applicationId = "com.taptech.mediasaver"
         minSdk = 24
         targetSdk = 35
-        versionCode = 10
-        versionName = "4.3.0"
+        versionCode = 11
+        versionName = "4.4.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -71,6 +71,10 @@ dependencies {
 
     // Thumbnail preview loading + dynamic blurred backdrop
     implementation("io.coil-kt:coil-compose:2.7.0")
+
+    // QR Code generation & camera scanning
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     // yt-dlp + FFmpeg engines for Android
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")

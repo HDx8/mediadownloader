@@ -1,5 +1,10 @@
 package com.taptech.mediasaver
 
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+
 import androidx.compose.material.icons.filled.Language
 
 import android.content.ClipData
@@ -73,13 +78,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
- val BgDark = Color(0xFF0F172A)
- val SurfaceDark = Color(0xFF1E293B)
- val CardBorder = Color(0xFF334155)
- val AccentTeal = Color(0xFF00C2A8)
- val AccentCyan = Color(0xFF4DD0E1)
- val TextPrimary = Color(0xFFF1F5F9)
- val TextMuted = Color(0xFF94A3B8)
+val BgDark = Color(0xFF0F172A)
+val SurfaceDark = Color(0xFF1E293B)
+private val CardBorder = Color(0xFF334155)
+val AccentTeal = Color(0xFF00C2A8)
+val AccentCyan = Color(0xFF4DD0E1)
+val TextPrimary = Color(0xFFF1F5F9)
+val TextMuted = Color(0xFF94A3B8)
 
 class MainActivity : ComponentActivity() {
     private val viewModel: DownloaderViewModel by viewModels()
@@ -166,6 +171,21 @@ fun MediaSaverMainScaffold(
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
     var activePlayer by remember { mutableStateOf<PlayerRequest?>(null) }
+    val qrContext = LocalContext.current
+    val qrScannerLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (!contents.isNullOrBlank()) {
+            val openedPack = viewModel.handleIncomingTextOrUri(contents)
+            if (!openedPack) {
+                selectedTab = 0
+                Toast.makeText(
+                    qrContext,
+                    if (currentLang == AppLanguage.AR) "تم التقاط الرابط من الباركود" else "Link scanned from QR",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
 
     val state by viewModel.uiState.collectAsState()
     val history by viewModel.history.collectAsState()
@@ -206,6 +226,20 @@ fun MediaSaverMainScaffold(
                         IconButton(onClick = { viewModel.clearHistory() }) {
                             Icon(Icons.Default.DeleteSweep, contentDescription = s.clearHistoryDesc)
                         }
+                    }
+                    IconButton(onClick = {
+                        val opts = ScanOptions().apply {
+                            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                            setPrompt(if (currentLang == AppLanguage.AR) "وجّه الكاميرا نحو باركود Thunder أو رابط تحميل" else "Point camera at a Thunder QR or download link")
+                            setBeepEnabled(true)
+                            setOrientationLocked(false)
+                        }
+                        qrScannerLauncher.launch(opts)
+                    }) {
+                        Icon(
+                            Icons.Default.QrCodeScanner,
+                            contentDescription = if (currentLang == AppLanguage.AR) "مسح باركود بالكاميرا" else "Scan QR Code"
+                        )
                     }
                     IconButton(onClick = { viewModel.openPackBuilder(prefillFromTasks = false) }) {
                         Icon(
@@ -1142,6 +1176,11 @@ fun PackBuilderDialog(
     }
     var statusMsg by remember { mutableStateOf<String?>(null) }
 
+    // Share mode: 0 = Both (Link + QR), 1 = Link only, 2 = QR only
+    var shareMode by remember { mutableIntStateOf(0) }
+    var generatedLink by remember { mutableStateOf<String?>(null) }
+    var generatedQr by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+
     fun addUrlsFromInput() {
         val urls = PackLinkCodec.extractWebUrls(inputText)
         if (urls.isEmpty()) {
@@ -1158,6 +1197,8 @@ fun PackBuilderDialog(
             }
         }
         inputText = ""
+        generatedLink = null
+        generatedQr = null
         statusMsg = if (added > 0) {
             if (isAr) "تمت إضافة $added رابط" else "Added $added link(s)"
         } else {
@@ -1165,22 +1206,34 @@ fun PackBuilderDialog(
         }
     }
 
+    fun buildLinkAndQr(): String? {
+        if (inputText.isNotBlank()) addUrlsFromInput()
+        if (items.isEmpty()) return null
+        val link = PackLinkCodec.encodePack(LinkPack(name = packName.trim(), items = items.toList()))
+        generatedLink = link
+        generatedQr = QrCodeHelper.generateQrBitmap(link, 720)
+        return link
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SurfaceDark,
         title = {
             Text(
-                text = if (isAr) "مشاركة عدة روابط في رابط واحد" else "Share Multiple Links as One",
+                text = if (isAr) "مشاركة الروابط (رابط / باركود)" else "Share Links (Link / QR)",
                 fontWeight = FontWeight.Bold,
                 color = TextPrimary,
                 fontSize = 17.sp
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedTextField(
                     value = packName,
-                    onValueChange = { packName = it },
+                    onValueChange = { packName = it; generatedLink = null; generatedQr = null },
                     label = { Text(if (isAr) "اسم الحزمة (اختياري)" else "Pack name (optional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -1197,6 +1250,35 @@ fun PackBuilderDialog(
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                // Share format selector: Link / QR / Both
+                Text(
+                    text = if (isAr) "طريقة المشاركة:" else "Share format:",
+                    color = AccentCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = shareMode == 0,
+                        onClick = { shareMode = 0 },
+                        label = { Text(if (isAr) "كلاهما" else "Both", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = shareMode == 1,
+                        onClick = { shareMode = 1 },
+                        label = { Text(if (isAr) "رابط فقط" else "Link", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = shareMode == 2,
+                        onClick = { shareMode = 2 },
+                        label = { Text(if (isAr) "باركود فقط" else "QR only", fontSize = 11.sp) }
+                    )
+                }
+
                 val msg = statusMsg
                 if (msg != null) {
                     Text(msg, color = AccentCyan, fontSize = 11.sp)
@@ -1208,11 +1290,8 @@ fun PackBuilderDialog(
                         color = TextMuted,
                         fontSize = 12.sp
                     )
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 180.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        items(items, key = { it.url }) { item ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items.forEach { item ->
                             Surface(
                                 color = BgDark,
                                 shape = RoundedCornerShape(8.dp),
@@ -1231,8 +1310,8 @@ fun PackBuilderDialog(
                                         modifier = Modifier.weight(1f)
                                     )
                                     IconButton(
-                                        onClick = { items.remove(item) },
-                                        modifier = Modifier.size(28.dp)
+                                        onClick = { items.remove(item); generatedLink = null; generatedQr = null },
+                                        modifier = Modifier.size(26.dp)
                                     ) {
                                         Icon(Icons.Default.Close, null, tint = Color(0xFFEF4444), modifier = Modifier.size(16.dp))
                                     }
@@ -1241,35 +1320,84 @@ fun PackBuilderDialog(
                         }
                     }
                 }
+
+                // Live QR Preview + Save to Gallery button
+                val qrBmp = generatedQr
+                if (qrBmp != null && (shareMode == 0 || shareMode == 2)) {
+                    Surface(
+                        color = Color.White,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 6.dp)
+                    ) {
+                        Image(
+                            bitmap = qrBmp.asImageBitmap(),
+                            contentDescription = "QR Code",
+                            modifier = Modifier.size(180.dp).padding(8.dp)
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val saved = QrCodeHelper.saveBitmapToGallery(
+                                context,
+                                qrBmp,
+                                packName.ifBlank { "Thunder_QR" }
+                            )
+                            Toast.makeText(
+                                context,
+                                if (saved != null) {
+                                    if (isAr) "تم حفظ الباركود في الاستوديو (Pictures/Thunder)" else "QR saved to Gallery (Pictures/Thunder)"
+                                } else {
+                                    if (isAr) "تعذّر حفظ الباركود" else "Failed to save QR"
+                                },
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.SaveAlt, null, modifier = Modifier.size(16.dp), tint = AccentTeal)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isAr) "حفظ الباركود في الاستوديو" else "Save QR to Gallery", fontSize = 12.sp, color = AccentTeal)
+                    }
+                } else if (items.isNotEmpty() && (shareMode == 0 || shareMode == 2)) {
+                    OutlinedButton(
+                        onClick = { buildLinkAndQr() },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.QrCode2, null, modifier = Modifier.size(16.dp), tint = AccentCyan)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isAr) "إنشاء ومعاينة الباركود" else "Generate & Preview QR", fontSize = 12.sp, color = AccentCyan)
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    if (inputText.isNotBlank()) addUrlsFromInput()
-                    if (items.isEmpty()) return@Button
-                    val shareLink = PackLinkCodec.encodePack(LinkPack(name = packName.trim(), items = items.toList()))
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Thunder Pack", shareLink))
-                    val shareText = if (packName.isNotBlank()) "${packName.trim()}\n$shareLink" else shareLink
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, shareText)
+                    val link = generatedLink ?: buildLinkAndQr() ?: return@Button
+                    val includeLink = (shareMode == 0 || shareMode == 1)
+                    val includeQr = (shareMode == 0 || shareMode == 2)
+                    if (includeLink) {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Thunder Pack", link))
                     }
-                    context.startActivity(
-                        Intent.createChooser(
-                            shareIntent,
-                            if (isAr) "مشاركة رابط الحزمة" else "Share Pack Link"
-                        )
+                    QrCodeHelper.shareQrAndOrLink(
+                        context = context,
+                        shareLink = link,
+                        packName = packName.trim(),
+                        bitmap = generatedQr,
+                        includeLink = includeLink,
+                        includeQr = includeQr,
+                        chooserTitle = if (isAr) "مشاركة حزمة Thunder" else "Share Thunder Pack"
                     )
-                    onDismiss()
                 },
                 enabled = items.isNotEmpty() || inputText.isNotBlank(),
                 shape = RoundedCornerShape(10.dp)
             ) {
                 Icon(Icons.Default.Share, null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(if (isAr) "إنشاء ومشاركة" else "Create & Share", fontSize = 13.sp)
+                Text(if (isAr) "مشاركة" else "Share", fontSize = 13.sp)
             }
         },
         dismissButton = {
