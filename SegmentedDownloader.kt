@@ -1,226 +1,188 @@
 package com.taptech.mediasaver
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.Collections
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
-data class RangeProbe(
+data class FileProbeInfo(
+    val contentLength: Long,
     val supportsRange: Boolean,
-    val totalBytes: Long
+    val contentType: String?,
+    val fileName: String?
 )
 
-object SegmentedDownloader {
-    private const val MIN_SEGMENT_SIZE_BYTES = 2L * 1024L * 1024L // 2 MB
-    private const val BUFFER_SIZE = 64 * 1024
+class SegmentedDownloader(
+    private val maxThreads: Int = 32,
+    private val minChunkBytes: Long = 256 * 1024L
+) {
+    private val isCancelled = AtomicBoolean(false)
+    private val isPaused = AtomicBoolean(false)
 
-    fun probeRangeSupport(urlStr: String): RangeProbe {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 12000
-                readTimeout = 12000
+    fun cancel() { isCancelled.set(true) }
+    fun pause() { isPaused.set(true) }
+
+    fun getOptimalThreadCount(contentLength: Long, supportsRange: Boolean): Int {
+        if (!supportsRange || contentLength <= minChunkBytes) return 1
+        val calculated = (contentLength / minChunkBytes).toInt()
+        return when {
+            contentLength >= 200L * 1024 * 1024 -> minOf(maxThreads, 32, calculated)
+            contentLength >= 50L * 1024 * 1024 -> minOf(maxThreads, 16, calculated)
+            contentLength >= 10L * 1024 * 1024 -> minOf(maxThreads, 8, calculated)
+            else -> minOf(maxThreads, 4, calculated).coerceAtLeast(1)
+        }
+    }
+
+    suspend fun probeFile(urlString: String, headers: Map<String, String> = emptyMap()): FileProbeInfo =
+        withContext(Dispatchers.IO) {
+            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                connectTimeout = 10_000
+                readTimeout = 10_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "Mozilla/5.0")
-                setRequestProperty("Range", "bytes=0-0")
-                connect()
+                headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
-            val code = conn.responseCode
-            if (code == HttpURLConnection.HTTP_PARTIAL) {
-                val cr = conn.getHeaderField("Content-Range") ?: ""
-                val total = cr.substringAfterLast("/", "").trim().toLongOrNull() ?: -1L
-                RangeProbe(supportsRange = total > 0L, totalBytes = total)
-            } else if (code in 200..299) {
-                val acceptRanges = conn.getHeaderField("Accept-Ranges") ?: ""
-                val len = conn.contentLengthLong
-                val supports = acceptRanges.contains("bytes", ignoreCase = true) && len > 0L
-                RangeProbe(supportsRange = supports, totalBytes = len)
-            } else {
-                RangeProbe(supportsRange = false, totalBytes = -1L)
-            }
-        } catch (_: Exception) {
-            RangeProbe(supportsRange = false, totalBytes = -1L)
-        } finally {
-            try { conn?.disconnect() } catch (_: Exception) {}
-        }
-    }
-
-    fun shouldUseSegmented(probe: RangeProbe, segments: Int): Boolean {
-        return segments > 1 && probe.supportsRange && probe.totalBytes >= MIN_SEGMENT_SIZE_BYTES
-    }
-
-    fun downloadSegmented(
-        urlStr: String,
-        segDir: File,
-        finalFile: File,
-        totalBytes: Long,
-        segments: Int,
-        isStopped: () -> Boolean,
-        isCancelled: () -> Boolean,
-        onProgress: (downloadedBytes: Long, totalBytes: Long, speedBytesPerSec: Double) -> Unit
-    ): Long {
-        if (!segDir.exists()) segDir.mkdirs()
-
-        val segCount = segments.coerceIn(2, 8)
-        val chunkSize = totalBytes / segCount
-        val ranges = Array(segCount) { i ->
-            val start = i * chunkSize
-            val end = if (i == segCount - 1) totalBytes - 1L else (start + chunkSize - 1L)
-            start to end
-        }
-
-        val totalDownloaded = AtomicLong(0L)
-        for (i in 0 until segCount) {
-            val f = File(segDir, "seg_$i.part")
-            val expected = (ranges[i].second - ranges[i].first) + 1L
-            if (f.exists()) {
-                val len = f.length().coerceAtMost(expected)
-                totalDownloaded.addAndGet(len)
+            try {
+                conn.connect()
+                val length = conn.contentLengthLong
+                val acceptRanges = conn.getHeaderField("Accept-Ranges")
+                val supportsRange = acceptRanges?.contains("bytes", ignoreCase = true) == true
+                val disposition = conn.getHeaderField("Content-Disposition")
+                val name = disposition?.substringAfter("filename=", "")?.trim('"', ' ')?.takeIf { it.isNotEmpty() }
+                FileProbeInfo(length, supportsRange, conn.contentType, name)
+            } finally {
+                conn.disconnect()
             }
         }
 
-        val activeConns = Collections.synchronizedList(mutableListOf<HttpURLConnection>())
-        val firstError = AtomicReference<Throwable?>(null)
-        val latch = CountDownLatch(segCount)
-        val executor = Executors.newFixedThreadPool(segCount)
+    suspend fun download(
+        urlString: String,
+        outputFile: File,
+        headers: Map<String, String> = emptyMap(),
+        onProgress: (downloadedBytes: Long, totalBytes: Long, threadsUsed: Int) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        try {
+            isCancelled.set(false)
+            isPaused.set(false)
 
-        for (i in 0 until segCount) {
-            executor.execute {
-                var conn: HttpURLConnection? = null
-                try {
-                    val (start, end) = ranges[i]
-                    val expected = (end - start) + 1L
-                    val segFile = File(segDir, "seg_$i.part")
-                    var already = if (segFile.exists()) segFile.length() else 0L
-                    if (already >= expected) {
-                        return@execute
-                    }
-                    if (isStopped()) {
-                        return@execute
-                    }
+            val probe = probeFile(urlString, headers)
+            val totalLength = probe.contentLength
+            val threads = getOptimalThreadCount(totalLength, probe.supportsRange)
 
-                    val reqStart = start + already
-                    conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 15000
-                        readTimeout = 30000
-                        instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "Mozilla/5.0")
-                        setRequestProperty("Range", "bytes=$reqStart-$end")
-                        connect()
-                    }
-                    activeConns.add(conn)
+            if (threads <= 1 || totalLength <= 0L) {
+                downloadSingleStream(urlString, outputFile, totalLength, headers, onProgress)
+                return@withContext Result.success(outputFile)
+            }
 
-                    val code = conn.responseCode
-                    if (code != HttpURLConnection.HTTP_PARTIAL && code != HttpURLConnection.HTTP_OK) {
-                        throw RuntimeException("HTTP $code on segment $i")
-                    }
-                    val appendMode = (code == HttpURLConnection.HTTP_PARTIAL && already > 0L)
-                    if (!appendMode && already > 0L) {
-                        totalDownloaded.addAndGet(-already)
-                        already = 0L
-                    }
+            val partDir = File(outputFile.parentFile, "${outputFile.name}.parts").apply { mkdirs() }
+            val chunkSize = totalLength / threads
+            val totalDownloaded = AtomicLong(0L)
 
-                    conn.inputStream.use { input ->
-                        FileOutputStream(segFile, appendMode).use { output ->
-                            val buffer = ByteArray(BUFFER_SIZE)
-                            var remaining = expected - already
-                            while (remaining > 0L) {
-                                if (isStopped() || firstError.get() != null) {
-                                    throw InterruptedException("Stopped")
-                                }
-                                val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                                val read = input.read(buffer, 0, toRead)
-                                if (read == -1) break
-                                output.write(buffer, 0, read)
-                                remaining -= read
-                                totalDownloaded.addAndGet(read.toLong())
-                            }
+            val ranges = (0 until threads).map { i ->
+                val start = i * chunkSize
+                val end = if (i == threads - 1) totalLength - 1 else (start + chunkSize - 1)
+                val partFile = File(partDir, "part_$i.part")
+                if (partFile.exists()) totalDownloaded.addAndGet(partFile.length())
+                Triple(i, start..end, partFile)
+            }
+
+            coroutineScope {
+                ranges.map { (_, range, partFile) ->
+                    async(Dispatchers.IO) {
+                        downloadChunk(urlString, range.first, range.last, partFile, headers) { bytes ->
+                            onProgress(totalDownloaded.addAndGet(bytes), totalLength, threads)
                         }
                     }
-                } catch (e: Throwable) {
-                    if (!isStopped()) {
-                        firstError.compareAndSet(null, e)
-                    }
-                } finally {
-                    conn?.let {
-                        activeConns.remove(it)
-                        try { it.disconnect() } catch (_: Exception) {}
-                    }
-                    latch.countDown()
+                }.awaitAll()
+            }
+
+            if (isCancelled.get() || isPaused.get()) {
+                return@withContext Result.failure(IllegalStateException(if (isPaused.get()) "PAUSED" else "CANCELLED"))
+            }
+
+            outputFile.outputStream().buffered().use { out ->
+                ranges.sortedBy { it.first }.forEach { (_, _, partFile) ->
+                    partFile.inputStream().buffered().use { input -> input.copyTo(out) }
                 }
             }
+            partDir.deleteRecursively()
+            Result.success(outputFile)
+        } catch (e: Exception) {
+            Result.failure(e)
         }
+    }
 
-        // Smooth speed monitor loop while segments are running
-        var windowStart = System.currentTimeMillis()
-        var lastBytes = totalDownloaded.get()
-        var smoothedSpeed = 0.0
-
-        while (latch.count > 0L) {
-            if (isStopped()) {
-                synchronized(activeConns) {
-                    for (c in activeConns) {
-                        try { c.disconnect() } catch (_: Exception) {}
-                    }
-                }
-                break
-            }
-            try { Thread.sleep(400L) } catch (_: InterruptedException) { break }
-
-            val now = System.currentTimeMillis()
-            val dt = now - windowStart
-            if (dt >= 800L) {
-                val cur = totalDownloaded.get()
-                val delta = (cur - lastBytes).coerceAtLeast(0L)
-                val instantSpeed = (delta * 1000.0) / dt
-                smoothedSpeed = if (smoothedSpeed <= 0.0) instantSpeed else (0.55 * smoothedSpeed + 0.45 * instantSpeed)
-                windowStart = now
-                lastBytes = cur
-                onProgress(cur, totalBytes, smoothedSpeed)
-            }
+    private fun downloadChunk(
+        urlString: String, start: Long, end: Long, partFile: File,
+        headers: Map<String, String>, onBytesRead: (Long) -> Unit
+    ) {
+        val existing = if (partFile.exists()) partFile.length() else 0L
+        val resumeStart = start + existing
+        if (resumeStart > end) return
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            setRequestProperty("Range", "bytes=$resumeStart-$end")
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
-
-        latch.await()
-        executor.shutdownNow()
-
-        if (isStopped()) {
-            if (isCancelled()) {
-                segDir.deleteRecursively()
-            }
-            throw InterruptedException("Stopped")
-        }
-
-        val err = firstError.get()
-        if (err != null) {
-            throw err
-        }
-
-        // Merge segments in order into finalFile
-        val buffer = ByteArray(BUFFER_SIZE)
-        var mergedBytes = 0L
-        FileOutputStream(finalFile, false).use { out ->
-            for (i in 0 until segCount) {
-                val segFile = File(segDir, "seg_$i.part")
-                if (!segFile.exists()) throw RuntimeException("Missing segment $i")
-                FileInputStream(segFile).use { inp ->
-                    while (true) {
-                        val read = inp.read(buffer)
+        try {
+            conn.connect()
+            RandomAccessFile(partFile, "rw").use { raf ->
+                raf.seek(existing)
+                conn.inputStream.use { input ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (!isCancelled.get() && !isPaused.get()) {
+                        val read = input.read(buffer)
                         if (read == -1) break
-                        out.write(buffer, 0, read)
-                        mergedBytes += read
+                        raf.write(buffer, 0, read)
+                        onBytesRead(read.toLong())
                     }
                 }
             }
+        } finally {
+            conn.disconnect()
         }
+    }
 
-        segDir.deleteRecursively()
-        return mergedBytes
+    private fun downloadSingleStream(
+        urlString: String, outputFile: File, totalLength: Long,
+        headers: Map<String, String>, onProgress: (Long, Long, Int) -> Unit
+    ) {
+        val existing = if (outputFile.exists()) outputFile.length() else 0L
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            if (existing > 0) setRequestProperty("Range", "bytes=$existing-")
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        try {
+            conn.connect()
+            val isAppend = existing > 0 && conn.responseCode == HttpURLConnection.HTTP_PARTIAL
+            var downloaded = if (isAppend) existing else 0L
+            RandomAccessFile(outputFile, "rw").use { raf ->
+                if (isAppend) raf.seek(existing) else raf.setLength(0)
+                conn.inputStream.use { input ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (!isCancelled.get() && !isPaused.get()) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        raf.write(buffer, 0, read)
+                        downloaded += read
+                        onProgress(downloaded, totalLength, 1)
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
     }
 }

@@ -1,0 +1,22 @@
+<!-- أضف هذه الـ intent-filter داخل <activity android:name=".MainActivity"> لاستقبال الروابط التلقائية -->
+<intent-filter>
+    <action android:name="android.intent.action.VIEW" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <category android:name="android.intent.category.BROWSABLE" />
+    <data android:scheme="thunder" android:host="pack" />
+</intent-filter>
+
+<intent-filter>
+    <action android:name="android.intent.action.VIEW" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <category android:name="android.intent.category.BROWSABLE" />
+    <data android:scheme="http" />
+    <data android:scheme="https" />
+    <data android:pathPattern=".*\\.mp4" />
+    <data android:pathPattern=".*\\.mkv" />
+    <data android:pathPattern=".*\\.zip" />
+    <data android:pathPattern=".*\\.apk" />
+</intent-filter>
+
+<!-- صلاحية الكاميرا لمسح الباركود -->
+<uses-permission android:name="android.permission.CAMERA" />
